@@ -52,8 +52,11 @@ struct ConnectionProfile {
     let name: String
     let profileID: String
     init(path: String) throws {
-        let value = try privateJSON(path)
-        guard value["version"] as? Int == 1, let text = value["endpoint"] as? String,
+        try self.init(data: privateData(path))
+    }
+    init(data: Data) throws {
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              value["version"] as? Int == 1, let text = value["endpoint"] as? String,
               let url = URL(string: text), let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == "https", components.host != nil, components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil, ["", "/"].contains(components.path),
