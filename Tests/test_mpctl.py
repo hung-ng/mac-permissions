@@ -153,8 +153,8 @@ class RunCLI(unittest.TestCase):
                 terminal.assert_not_called()
                 self.assertEqual([mock.call(target=mock.ANY, daemon=True)] * 4, thread.call_args_list)
                 self.assertEqual(self.client.call.call_args_list, [
-                    mock.call("GET", self.route, timeout=mock.ANY),
-                    mock.call("GET", self.route + "/events?after=0", timeout=mock.ANY),
+                    mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
+                    mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
                     mock.call("GET", self.route + "/events?after=" + str(len(events)), timeout=1),
                 ])
 
@@ -179,8 +179,8 @@ class RunCLI(unittest.TestCase):
         self.assertEqual(self.submission_id, self.client.submit.call_args.kwargs["submissionID"])
         self.assertEqual(self.client.call.call_args_list, [
             mock.call("GET", self.submission_lookup, timeout=2),
-            mock.call("GET", self.route, timeout=mock.ANY),
-            mock.call("GET", self.route + "/events?after=0", timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
         ])
 
     def test_lost_launch_reply_against_a_legacy_helper_never_reposts(self):
@@ -232,7 +232,7 @@ class RunCLI(unittest.TestCase):
         self.assertEqual(self.client.call.call_args_list, [
             mock.call("GET", self.submission_lookup, timeout=2),
             mock.call("POST", self.route + "/cancel", {}),
-            mock.call("GET", self.route, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
         ])
 
     def test_interrupt_during_worker_start_prevents_late_launch_dispatch(self):
@@ -309,8 +309,8 @@ class RunCLI(unittest.TestCase):
             mock.call("GET", self.submission_lookup, timeout=2),
             mock.call("POST", self.route + "/cancel", {}),
             mock.call("POST", self.route + "/cancel", {}),
-            mock.call("GET", self.route, timeout=mock.ANY),
-            mock.call("GET", self.route + "/events?after=0", timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=1", timeout=1),
         ])
 
@@ -318,7 +318,7 @@ class RunCLI(unittest.TestCase):
         cancellations = 0
         polls = 0
 
-        def call(method, path, body=None, *, timeout=None):
+        def call(method, path, body=None, *, abort=None, timeout=None):
             nonlocal cancellations, polls
             if path == self.route:
                 return {"state": "running", "pid": 1234}
@@ -372,8 +372,8 @@ class RunCLI(unittest.TestCase):
             with self.assertRaisesRegex(APIError, "Unknown route or request"):
                 read_existing_request(self.client, self.route)
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.route, timeout=mock.ANY),
-            mock.call("GET", self.route, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
         ])
 
     def test_recovery_stops_at_the_approval_deadline(self):
@@ -390,8 +390,8 @@ class RunCLI(unittest.TestCase):
                 read_existing_request(self.client, self.route, deadline=.4)
         self.assertEqual(.4, now)
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.route, timeout=.4),
-            mock.call("GET", self.route, timeout=.2),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=.4),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=.2),
         ])
 
     def test_in_progress_poll_respects_the_approval_deadline(self):
@@ -411,7 +411,7 @@ class RunCLI(unittest.TestCase):
                 with self.assertRaisesRegex(Unavailable, "Could not reconnect to the same request"):
                     read_existing_request(self.client, self.route, deadline=time.monotonic() + .1)
             self.assertFalse(completed.is_set())
-            self.client.call.assert_called_once_with("GET", self.route, timeout=mock.ANY)
+            self.client.call.assert_called_once_with("GET", self.route, abort=mock.ANY, timeout=mock.ANY)
             self.assertLessEqual(self.client.call.call_args.kwargs["timeout"], .1)
         finally:
             release.set()
@@ -470,9 +470,9 @@ class RunCLI(unittest.TestCase):
             with self.assertRaisesRegex(APIError, "Could not confirm delivery of input"):
                 run(self.client, self.options)
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.route, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
             mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
-            mock.call("GET", self.route + "/events?after=0", timeout=mock.ANY),
+            mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
             mock.call("POST", self.route + "/cancel", {}),
         ])
 
@@ -493,10 +493,10 @@ class RunCLI(unittest.TestCase):
             self.assertEqual(9, run(self.client, self.options))
             self.assertEqual(b"first\nsecond\n", stdout.buffer.getvalue())
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.route, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
             mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
-            mock.call("GET", self.route + "/events?after=0", timeout=mock.ANY),
-            mock.call("GET", self.route + "/events?after=1", timeout=mock.ANY),
+            mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.route + "/events?after=1", abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=2", timeout=1),
         ])
 
@@ -509,6 +509,6 @@ class RunCLI(unittest.TestCase):
                     with self.assertRaisesRegex(APIError, "Launch did not start: " + state):
                         run(self.client, self.options)
                 self.assertEqual(self.client.call.call_args_list, [
-                    mock.call("GET", self.route, timeout=mock.ANY),
+                    mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
                     mock.call("POST", self.route + "/cancel", {}),
                 ])

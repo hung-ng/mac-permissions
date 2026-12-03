@@ -14,7 +14,7 @@ import termios
 import tty
 import uuid
 
-from api import APIError, InvalidResponse, Unavailable, Client, default_token
+from api import APIError, InvalidResponse, Unavailable, Client, RequestAbort, default_token
 
 RECONNECT_WINDOW = 10
 REQUEST_ACTION_STATES = {
@@ -75,8 +75,12 @@ def read_reply(client, path, *, timeout=None, deadline=None):
     reply_deadline = time.monotonic() + timeout
     if deadline is not None:
         reply_deadline = min(reply_deadline, deadline)
-    return bounded_request(lambda **options: client.call("GET", path, **options),
-                           "Timed out waiting for the helper reply.", request_timeout=timeout, deadline=reply_deadline)
+    abort = RequestAbort()
+    try:
+        return bounded_request(lambda **options: client.call("GET", path, abort=abort, **options),
+                               "Timed out waiting for the helper reply.", request_timeout=timeout, deadline=reply_deadline)
+    finally:
+        abort.abort()
 
 
 def read_existing_request(client, path, *, interrupted=None, deadline=None):

@@ -4,10 +4,13 @@ import http.client
 import ipaddress
 import os
 import pathlib
+import socket
 import stat
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import partial
 
 
 class APIError(RuntimeError):
@@ -22,6 +25,73 @@ class Unavailable(APIError):
 
 class InvalidResponse(APIError):
     pass
+
+
+class RequestAbort:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._socket = None
+        self._aborted = False
+
+    def attach(self, connected_socket):
+        with self._lock:
+            if self._aborted:
+                raise Unavailable("The helper request was interrupted.")
+            # urllib and TLS can take ownership of the original socket.
+            self._socket = socket.socket(fileno=os.dup(connected_socket.fileno()))
+
+    def abort(self):
+        with self._lock:
+            self._aborted = True
+            connection, self._socket = self._socket, None
+        if connection is not None:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            finally:
+                connection.close()
+
+    def release(self):
+        with self._lock:
+            connection, self._socket = self._socket, None
+        if connection is not None:
+            connection.close()
+
+
+def interruptible_connection(factory, abort, host, **options):
+    connection = factory(host, **options)
+    create_socket = connection._create_connection
+
+    def connect(*args, **kwargs):
+        connected_socket = create_socket(*args, **kwargs)
+        try:
+            abort.attach(connected_socket)
+        except BaseException:
+            connected_socket.close()
+            raise
+        return connected_socket
+
+    # Hook the TCP connection before TLS wraps it and urllib starts reading.
+    connection._create_connection = connect
+    return connection
+
+
+class InterruptibleHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        abort = getattr(request, "abort", None)
+        if abort is None:
+            return super().http_open(request)
+        return self.do_open(partial(interruptible_connection, http.client.HTTPConnection, abort), request)
+
+
+class InterruptibleHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        abort = getattr(request, "abort", None)
+        if abort is None:
+            return super().https_open(request)
+        return self.do_open(partial(interruptible_connection, http.client.HTTPSConnection, abort), request,
+                            context=self._context)
 
 
 def has_invalid_url_text(value, delimiters):
@@ -74,14 +144,16 @@ class Client:
         self.endpoint = parsed.geturl().rstrip("/")
         self.token = credential(token_file)
         # No environment proxy can intercept bearer credentials or local helper traffic.
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                                  InterruptibleHTTPHandler(), InterruptibleHTTPSHandler())
 
-    def call(self, method, path, body=None, *, timeout=10, before_send=None):
+    def call(self, method, path, body=None, *, timeout=10, before_send=None, abort=None):
         if not path.startswith("/v1/"):
             raise APIError("Only version 1 API paths are supported")
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         request = urllib.request.Request(self.endpoint + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+        request.abort = abort
         if before_send is not None:
             before_send()
         try:
@@ -107,6 +179,9 @@ class Client:
             raise Unavailable(str(error.reason)) from error
         except (OSError, http.client.HTTPException) as error:
             raise Unavailable(str(error)) from error
+        finally:
+            if abort is not None:
+                abort.release()
 
     def requests(self):
         history = []
