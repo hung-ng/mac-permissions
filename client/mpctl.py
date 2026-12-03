@@ -204,7 +204,7 @@ def run(client, options):
                     print(result["problem"], file=sys.stderr)
                     return 74
                 return result["exitCode"]
-            if input_interrupted.is_set() and not interrupted.is_set():
+            if input_interrupted.is_set() and "exitCode" not in result and not interrupted.is_set():
                 raise APIError("Could not confirm delivery of input to the running tool.")
             time.sleep(.03)
     except BaseException:
