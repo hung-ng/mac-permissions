@@ -36,13 +36,14 @@ class Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="mac-permissions-tests-")
+        cls.addClassCleanup(cls.temp.cleanup)
         cls.state = pathlib.Path(cls.temp.name) / "state"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0)); cls.port = sock.getsockname()[1]
         cls.endpoint = "http://127.0.0.1:" + str(cls.port)
         cls.log = open(pathlib.Path(cls.temp.name) / "helper.log", "wb")
-        cls.helper = subprocess.Popen([str(HELPER),
-            "--headless", "--port", str(cls.port), "--state-dir", str(cls.state)], stdout=cls.log, stderr=cls.log)
+        cls.addClassCleanup(cls.log.close)
+        cls.helper = cls.start_helper()
         eventually(lambda: (cls.state / "owner.token").exists())
         cls.owner = Client(cls.endpoint, str(cls.state / "owner.token"))
         cls.launcher = Client(cls.endpoint, str(cls.state / "launcher.token"))
@@ -55,13 +56,20 @@ class Integration(unittest.TestCase):
         eventually(ready)
 
     @classmethod
-    def tearDownClass(cls):
-        cls.helper.terminate()
+    def start_helper(cls):
+        command = [str(HELPER), "--headless", "--port", str(cls.port), "--state-dir", str(cls.state)]
+        process = subprocess.Popen(command, stdout=cls.log, stderr=cls.log)
+        cls.addClassCleanup(cls.stop_helper, process)
+        return process
+
+    @staticmethod
+    def stop_helper(process):
+        process.terminate()
         try:
-            cls.helper.wait(5)
+            process.wait(5)
         except subprocess.TimeoutExpired:
-            cls.helper.kill(); cls.helper.wait()
-        cls.log.close(); cls.temp.cleanup()
+            process.kill()
+            process.wait()
 
     def submit(self, args, executable="/usr/bin/python3", tty=False, cwd=None, env=None, **extra):
         return self.launcher.submit(executable, args, cwd or self.temp.name, env or {"PATH": "/usr/bin:/bin"}, tty, **extra)
@@ -262,7 +270,7 @@ class Integration(unittest.TestCase):
             first=eventually(pending);self.assertEqual('blocked',self.approve(first)['state'])
             self.helper.terminate();self.helper.wait(6);time.sleep(.3)
             self.assertIsNone(process.poll())
-            type(self).helper=subprocess.Popen([str(HELPER),'--headless','--port',str(self.port),'--state-dir',str(self.state)],stdout=self.log,stderr=self.log)
+            type(self).helper = self.start_helper()
             def restarted():
                 try:return self.owner.call('GET','/v1/status')
                 except APIError:return None

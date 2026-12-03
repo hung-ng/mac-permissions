@@ -39,12 +39,14 @@ class NativeConnection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="mac-permissions-tls-")
+        cls.addClassCleanup(cls.temp.cleanup)
         cls.folder = pathlib.Path(cls.temp.name)
         cls.state = cls.folder / "state"
         cls.helper_port, cls.bridge_port = port(), port()
         cls.log = (cls.folder / "process.log").open("wb")
-        cls.helper = subprocess.Popen([str(HELPER),
-            "--headless", "--state-dir", str(cls.state), "--port", str(cls.helper_port)], stdout=cls.log, stderr=cls.log)
+        cls.addClassCleanup(cls.log.close)
+        cls.helper_command = [str(HELPER), "--headless", "--state-dir", str(cls.state), "--port", str(cls.helper_port)]
+        cls.helper = cls.start_app(cls.helper_command)
         wait_for(lambda: (cls.state / "owner.token").exists())
         cls.owner = Client("http://127.0.0.1:" + str(cls.helper_port), str(cls.state / "owner.token"))
         def ready():
@@ -60,7 +62,7 @@ class NativeConnection(unittest.TestCase):
         value = json.loads(cls.config.read_text()); value["hosts"].append("localhost"); cls.config.write_text(json.dumps(value)); cls.config.chmod(0o600)
         cls.controller = str(BUILD_DIR / "Mac Permissions.app/Contents/MacOS/Controller")
         cls.bridge_command = [str(BUILD_DIR / "Mac Permissions Bridge.app/Contents/MacOS/Bridge"), "--headless", "--config", str(cls.config)]
-        cls.bridge = subprocess.Popen(cls.bridge_command, stdout=cls.log, stderr=cls.log)
+        cls.bridge = cls.start_app(cls.bridge_command)
         def listening():
             try:
                 with socket.create_connection(("127.0.0.1", cls.bridge_port), timeout=.2):
@@ -70,14 +72,19 @@ class NativeConnection(unittest.TestCase):
         wait_for(listening)
 
     @classmethod
-    def tearDownClass(cls):
-        for process in (cls.bridge, cls.helper):
-            process.terminate()
-            try:
-                process.wait(6)
-            except subprocess.TimeoutExpired:
-                process.kill(); process.wait()
-        cls.log.close(); cls.temp.cleanup()
+    def start_app(cls, command):
+        process = subprocess.Popen(command, stdout=cls.log, stderr=cls.log)
+        cls.addClassCleanup(cls.stop_app, process)
+        return process
+
+    @staticmethod
+    def stop_app(process):
+        process.terminate()
+        try:
+            process.wait(6)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
     def changed_profile(self, **changes):
         value = dict(self.profile_value, **changes)
@@ -198,7 +205,7 @@ class NativeConnection(unittest.TestCase):
         request=self.owner.call("POST","/v1/requests",dict(operation="probe",path=self.temp.name))
         type(self).bridge.terminate();type(self).bridge.wait(5)
         result=self.check();self.assertNotEqual(0,result.returncode)
-        type(self).bridge=subprocess.Popen(self.bridge_command,stdout=self.log,stderr=self.log)
+        type(self).bridge = self.start_app(self.bridge_command)
         def connected():
             result=self.check()
             return result if result.returncode==0 else None
@@ -209,7 +216,7 @@ class NativeConnection(unittest.TestCase):
         type(self).helper.terminate();type(self).helper.wait(6)
         result=self.check();self.assertNotEqual(0,result.returncode)
         self.assertIn("mini helper is unavailable",result.stderr)
-        type(self).helper=subprocess.Popen([str(HELPER),"--headless", "--state-dir",str(self.state),"--port",str(self.helper_port)],stdout=self.log,stderr=self.log)
+        type(self).helper = self.start_app(self.helper_command)
         def connected():
             result=self.check()
             return result if result.returncode==0 else None
