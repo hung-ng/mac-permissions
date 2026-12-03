@@ -50,12 +50,16 @@ final class Session {
             }
         }
         DispatchQueue.global().async { [self] in
-            let status = Int(mp_wait(pid))
-            // Kill remaining members of this process group so inherited pipes cannot hang completion.
-            kill(-pid, SIGTERM)
+            // Keep the leader's PID reserved until the group has finished with its output pipes.
+            if mp_wait_without_reaping(pid) == 0 {
+                kill(-pid, SIGTERM)
+                if group.wait(timeout: .now() + 2) == .timedOut {
+                    kill(-pid, SIGKILL)
+                }
+            }
             group.wait()
             inputLock.lock(); if input >= 0 { close(input); input = -1 }; inputLock.unlock()
-            lock.lock(); exitCode = status; lock.unlock()
+            lock.lock(); exitCode = Int(mp_wait(pid)); lock.unlock()
         }
     }
     func append(_ data: Data, stream: String) {

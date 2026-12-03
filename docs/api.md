@@ -40,6 +40,8 @@ The request ID is also the session ID.
 
 Completion includes the child's `exitCode`. A signal exit uses 128 plus the signal number. Pipe mode preserves separate streams; PTY mode merges them. The native PTY has a controlling terminal, and the helper records the target's observed ancestry at launch.
 
+After the launched tool exits, the helper sends SIGTERM to its process group. If members keep an inherited output pipe open for two seconds, the helper sends SIGKILL.
+
 The output buffer holds at most 16 MiB of unacknowledged output. Overflow cancels the session and reports incomplete output. The helper retains at most 500 requests until restart. Descendants that deliberately detach from the process group are outside cancellation guarantees. Detaching a process is also outside the tested permission path.
 
 ## Report a real permission block
