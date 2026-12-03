@@ -414,8 +414,10 @@ def main():
     if options.action == "read-fixture":
         read_fixture(client, os.path.abspath(options.path))
         return 0
-    if options.action in ("status", "requests"):
-        dump(client.call("GET", "/v1/" + options.action))
+    if options.action == "requests":
+        dump(client.requests())
+    elif options.action == "status":
+        dump(client.call("GET", "/v1/status"))
     elif options.action in ("probe", "diagnose"):
         if options.action == "diagnose":
             try:

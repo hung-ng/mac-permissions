@@ -106,6 +106,50 @@ class Client:
         except (OSError, http.client.HTTPException) as error:
             raise Unavailable(str(error)) from error
 
+    def requests(self):
+        history = []
+        seen = set()
+        cursor = None
+        restarted = False
+        while True:
+            query = {"limit": 50}
+            if cursor is not None:
+                query["before"] = cursor
+            page = self.call("GET", "/v1/requests?" + urllib.parse.urlencode(query))
+            requests = page.get("requests")
+            if not isinstance(requests, list):
+                raise InvalidResponse("Helper returned an invalid request list")
+            if {"requestCount", "before", "nextBefore"}.isdisjoint(page):
+                # Older helpers ignore pagination and return the complete list.
+                return page
+
+            count = page.get("requestCount")
+            if type(count) is not int or count < len(requests):
+                raise InvalidResponse("Helper returned an invalid request count")
+            before = page.get("before")
+            if before != cursor:
+                if before is not None:
+                    raise InvalidResponse("Helper returned an unexpected request history cursor")
+                if restarted:
+                    raise InvalidResponse("Request history changed twice while reading it. Try again")
+                # A missing cursor means the helper sent its first page again.
+                restarted = True
+                history.clear()
+                seen.clear()
+
+            for request in requests:
+                request_id = request.get("id") if isinstance(request, dict) else None
+                if not isinstance(request_id, str) or not request_id or request_id in seen:
+                    raise InvalidResponse("Helper returned an invalid or repeated request ID")
+                seen.add(request_id)
+            history.extend(requests)
+
+            cursor = page.get("nextBefore")
+            if cursor is None:
+                return {"requests": history}
+            if not requests or cursor != requests[-1]["id"]:
+                raise InvalidResponse("Helper returned an invalid next request history cursor")
+
     def submit(self, executable, args, cwd, env, tty=False, **extra):
         return self.call("POST", "/v1/requests", dict(operation="launch", executable=executable,
             args=args, cwd=cwd, env=env, tty=tty, **extra))
