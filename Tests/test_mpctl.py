@@ -150,7 +150,7 @@ class RunCLI(unittest.TestCase):
                     if not tty:
                         self.assertIn(b"child diagnostic", stderr.buffer.getvalue())
                 terminal.assert_not_called()
-                thread.assert_called_once_with(target=mock.ANY, daemon=True)
+                self.assertEqual([mock.call(target=mock.ANY, daemon=True)] * 2, thread.call_args_list)
                 self.assertEqual(self.client.call.call_args_list, [
                     mock.call("GET", self.route),
                     mock.call("GET", self.route + "/events?after=0"),
@@ -200,7 +200,7 @@ class RunCLI(unittest.TestCase):
             self.assertEqual(accepted, submit_fixture_read(self.client, "/fixture/probe.txt"))
         self.assertEqual([
             mock.call("POST", "/v1/requests", {"operation": "read-fixture", "path": "/fixture/probe.txt",
-                                               "submissionID": self.submission_id}),
+                                               "submissionID": self.submission_id}, timeout=mock.ANY),
             mock.call("GET", self.submission_lookup, timeout=2),
         ], self.client.call.call_args_list)
 
@@ -232,6 +232,18 @@ class RunCLI(unittest.TestCase):
             mock.call("POST", self.route + "/cancel", {}),
             mock.call("GET", self.route),
         ])
+
+    def test_interrupt_during_worker_start_prevents_late_launch_dispatch(self):
+        def interrupt_start():
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+        with mock.patch("mpctl.threading.Thread") as worker:
+            worker.return_value.start.side_effect = interrupt_start
+            self.assertEqual(130, run(self.client, self.options))
+        worker.assert_called_once()
+        worker.call_args.kwargs["target"]()
+        self.client.submit.assert_not_called()
+        self.client.call.assert_not_called()
 
     def test_lost_early_cancellation_reply_recovers_and_drains_running_tool(self):
         def interrupt_submit(*args, **options):
@@ -285,6 +297,7 @@ class RunCLI(unittest.TestCase):
 
         self.client.call.side_effect = call
         with mock.patch("mpctl.threading.Thread"), mock.patch("mpctl.time.sleep"), \
+                mock.patch("mpctl.bounded_request", side_effect=lambda request, *args, **options: request(timeout=10)), \
                 mock.patch.object(sys, "stderr", io.StringIO()):
             self.assertEqual(143, run(self.client, self.options))
         self.assertEqual(3, cancellations)

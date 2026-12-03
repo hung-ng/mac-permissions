@@ -103,9 +103,9 @@ def bounded_request(request, timeout_message, *, request_timeout, retry_reads=Fa
         else:
             outcome.put(value)
 
-    # A reply that arrives in small chunks can outlast the socket timeout.
-    threading.Thread(target=receive_reply, daemon=True).start()
     try:
+        # A reply that arrives in small chunks can outlast the socket timeout.
+        threading.Thread(target=receive_reply, daemon=True).start()
         result = outcome.get(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty:
         raise Unavailable(timeout_message) from None
@@ -232,9 +232,10 @@ def send_input(client, path, data, sequence, interrupted):
 
 def submit_fixture_read(client, path):
     submission_id = str(uuid.uuid4())
+    body = dict(operation="read-fixture", path=path, submissionID=submission_id)
     try:
-        request = client.call("POST", "/v1/requests",
-                              dict(operation="read-fixture", path=path, submissionID=submission_id))
+        request = bounded_request(lambda **options: client.call("POST", "/v1/requests", body, **options),
+                                  "Timed out waiting for the read submission reply.", request_timeout=RECONNECT_WINDOW)
         if not has_request_id(request):
             raise InvalidResponse("The helper did not return a request ID.")
         return request
@@ -341,9 +342,11 @@ def run(client, options):
                  context=dict(launcherPID=os.getpid(), launcherPPID=os.getppid()))
     if options.failure_json:
         extra["failure"] = json.loads(pathlib.Path(options.failure_json).read_text())
+    launch_args = (os.path.abspath(executable), command[1:], os.path.abspath(options.cwd), dict(os.environ), terminal)
 
     route = None
     submitting = False
+    submission_started = threading.Event()
     cancelling = False
     cancel_sent = False
     early_cancel_failed = False
@@ -353,6 +356,12 @@ def run(client, options):
     saved_terminal = None
     input_stop = threading.Event()
     input_interrupted = threading.Event()
+
+    def submit_launch(**request_options):
+        submission_started.set()
+        if interrupted.is_set():
+            raise SubmissionInterrupted()
+        return client.submit(*launch_args, **request_options, **extra)
 
     def cancel_request():
         nonlocal cancelling, cancel_sent
@@ -418,8 +427,8 @@ def run(client, options):
                 submitting = True
                 if interrupted.is_set():
                     return 128 + cancel_signal
-                candidate = client.submit(os.path.abspath(executable), command[1:], os.path.abspath(options.cwd),
-                                          dict(os.environ), terminal, **extra)
+                candidate = bounded_request(submit_launch, "Timed out waiting for the launch submission reply.",
+                                            request_timeout=RECONNECT_WINDOW)
                 if not has_request_id(candidate):
                     raise InvalidResponse("The helper did not return a request ID.")
                 request = candidate
@@ -428,6 +437,8 @@ def run(client, options):
         except SubmissionInterrupted:
             # The signal can interrupt the inner cleanup before it clears this flag.
             submitting = False
+            if not submission_started.is_set():
+                return 128 + cancel_signal
         except APIError as error:
             if not reply_unavailable(error):
                 raise
