@@ -321,6 +321,25 @@ class NativeConnection(unittest.TestCase):
                                     result = json.loads(checked.stdout)
                                     self.assertEqual(actual, result["request"])
                                     self.assertEqual(errno.ENOENT if behavior == "blocked" else 0, result["errno"])
+                        for behavior in ("recorded", "pending"):
+                            with self.subTest(browser_view=behavior):
+                                request = self.owner.call("POST", "/v1/requests", {"operation": "probe", "path": self.temp.name})
+                                request_route = "/v1/requests/" + request["id"]
+                                traffic.clear()
+                                approval_route = None
+                                checked = subprocess.run([self.controller, "--smoke", "--profile", profile,
+                                                          "--approve-test-request", request["id"]],
+                                                         capture_output=True, text=True, timeout=20)
+                                actual = self.owner.call("GET", request_route)
+                                self.assertEqual(1, traffic.count(("POST", request_route + "/approve")))
+                                if behavior == "recorded":
+                                    self.assertEqual(0, checked.returncode, checked.stderr)
+                                    self.assertEqual("", json.loads(checked.stdout)["error"])
+                                    self.assertEqual("succeeded", actual["state"])
+                                else:
+                                    self.assertEqual(1, checked.returncode, checked.stdout)
+                                    self.assertIn("Approval response unavailable", checked.stderr)
+                                    self.assertEqual("pending", actual["state"])
                     finally:
                         self.stop_app(bridge)
             finally:

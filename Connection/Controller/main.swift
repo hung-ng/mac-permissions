@@ -214,17 +214,22 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         if let id = option("--approve-test-request") {
             guard UUID(uuidString: id) != nil else { exit(1) }
             web.callAsyncJavaScript("""
-                let request, before;
+                let request, before, page;
                 do {
-                    const page = await api('snapshot', before ? {before} : undefined);
+                    page = await api('snapshot', before ? {before} : undefined);
                     request = page.requests.find(item => item.id === id);
                     before = page.nextBefore;
                 } while (!request && before);
                 if (!request || request.spec.operation !== 'probe') {
                     throw Error('Only a harmless test probe can be approved in smoke mode');
                 }
-                await api('action', {id: request.id, fingerprint: request.fingerprint, action: 'approve'});
+                historyCursor = page.before ?? null;
                 await refresh();
+                const button = document.querySelector(`button.primary[data-action-key="${id}"]`);
+                if (!button || button.disabled) throw Error('The probe approval control is unavailable');
+                await performAction(button, 'action', {id: request.id, fingerprint: request.fingerprint, action: 'approve'});
+                const error = document.querySelector('#error').textContent;
+                if (error) throw Error(error);
                 return true;
                 """, arguments: ["id": id.lowercased()], in: nil, in: .page) { [self] result in
                 if case .failure(let error) = result { fputs("Native UI approval failed: \(error)\n", stderr); exit(1) }
