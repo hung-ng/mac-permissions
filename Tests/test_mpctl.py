@@ -2,12 +2,13 @@ import base64
 import io
 import pathlib
 import sys
+import threading
 import unittest
 from argparse import Namespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
-from mpctl import APIError, run
+from mpctl import APIError, acknowledge_output, run
 
 
 class RunCLI(unittest.TestCase):
@@ -39,18 +40,26 @@ class RunCLI(unittest.TestCase):
                 stderr = io.TextIOWrapper(io.BytesIO(), write_through=True)
                 stdin = mock.Mock()
                 with stdout, stderr, mock.patch.multiple(sys, stdin=stdin, stdout=stdout, stderr=stderr):
-                    with mock.patch("mpctl.termios.tcgetattr") as terminal, mock.patch("mpctl.threading.Thread") as thread:
+                    with mock.patch("mpctl.termios.tcgetattr") as terminal, \
+                            mock.patch("mpctl.threading.Thread", wraps=threading.Thread) as thread:
                         self.assertEqual(run(self.client, self.options), code)
                     self.assertEqual(stdout.buffer.getvalue(), b"finished\xff")
                     if not tty:
                         self.assertIn(b"child diagnostic", stderr.buffer.getvalue())
                 terminal.assert_not_called()
-                thread.assert_not_called()
+                thread.assert_called_once_with(target=mock.ANY, daemon=True)
                 self.assertEqual(self.client.call.call_args_list, [
                     mock.call("GET", self.route),
                     mock.call("GET", self.route + "/events?after=0"),
                     mock.call("GET", self.route + "/events?after=" + str(len(events)), timeout=1),
                 ])
+
+    def test_final_ack_wait_has_a_deadline(self):
+        with mock.patch("mpctl.threading.Thread") as worker:
+            acknowledge_output(self.client, self.route, 4)
+        worker.assert_called_once_with(target=mock.ANY, daemon=True)
+        worker.return_value.start.assert_called_once_with()
+        worker.return_value.join.assert_called_once_with(timeout=1)
 
     def test_still_rejects_unlaunched_requests(self):
         for state in ("denied", "cancelled"):

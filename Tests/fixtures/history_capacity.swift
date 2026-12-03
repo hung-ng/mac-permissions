@@ -1,6 +1,21 @@
 import Foundation
 import Darwin
 
+private final class FixtureClock {
+    private let lock = NSLock()
+    private var now: TimeInterval = 1000
+
+    func read() -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return now
+    }
+
+    func advance(_ interval: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        now += interval
+    }
+}
+
 @main
 struct HistoryCapacity {
     static func require(_ condition: Bool, _ description: String) throws {
@@ -17,10 +32,22 @@ struct HistoryCapacity {
         try fail("Expected rejection: " + message)
     }
 
+    static func waitForExit(_ session: Session) throws {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            session.lock.lock()
+            let ended = session.exitCode != nil
+            session.lock.unlock()
+            if ended { return }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        try fail("The fixture tool did not finish")
+    }
+
     static func main() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
-        var now: TimeInterval = 1000
-        let core = try Core(state: root.appendingPathComponent("retention-state"), port: 43187, clock: { now })
+        let clock = FixtureClock()
+        let core = try Core(state: root.appendingPathComponent("retention-state"), port: 43187, clock: clock.read)
 
         func call(_ method: String, _ path: String, _ body: [String: Any] = [:],
                   query: [String: String] = [:], role: String = "owner") throws -> [String: Any] {
@@ -53,15 +80,19 @@ struct HistoryCapacity {
         func poll(_ launch: [String: Any], after: Int = 0) throws -> [String: Any] {
             try call("GET", route(launch) + "/events", query: ["after": String(after)], role: "launcher")
         }
+        func waitForEvents(_ launch: [String: Any], until predicate: ([String: Any]) -> Bool) throws -> [String: Any] {
+            let deadline = Date().addingTimeInterval(5)
+            var result = try poll(launch)
+            while !predicate(result), Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+                result = try poll(launch)
+            }
+            try require(predicate(result), "The fixture did not reach the expected output state")
+            return result
+        }
 
         let output = try launch("/usr/bin/printf", ["retained output"])
-        var completion = try poll(output)
-        let deadline = Date().addingTimeInterval(5)
-        while completion["complete"] as? Bool != true, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-            completion = try poll(output)
-        }
-        try require(completion["complete"] as? Bool == true, "The fixture tool did not finish")
+        let completion = try waitForEvents(output) { $0["complete"] as? Bool == true }
         if let events = completion["events"] as? [[String: Any]], let chunk = events.first?["data"] as? String {
             try require(Data(base64Encoded: chunk) == Data("retained output".utf8), "Unexpected fixture output")
         } else {
@@ -72,22 +103,28 @@ struct HistoryCapacity {
         let expired = try probe(root.path)
         let blocked = try probe(root.appendingPathComponent("missing").path)
         try approve(blocked)
-        now += 50
+        clock.advance(10)
+        let silent = try launch("/usr/bin/true", [])
+        try waitForExit(core.sessions[silent["id"] as! String]!)
+        clock.advance(10)
+        let early = try launch("/bin/sh", ["-c", "printf '%s' 'early output'; read -r line"])
+        let earlySession = core.sessions[early["id"] as! String]!
+        defer { earlySession.cancel() }
+        let earlyOutput = try waitForEvents(early) { ($0["events"] as? [[String: Any]])?.isEmpty == false }
+        _ = try poll(early, after: earlyOutput["next"] as! Int)
+        try requireState(early, "running")
+        try earlySession.writeInput(Data("done\n".utf8), eof: true)
+        try waitForExit(earlySession)
+
+        clock.advance(30)
         let finishedProbe = try probe(root.path)
         try approve(finishedProbe)
-        now += 601
+        clock.advance(601)
         let running = try launch("/bin/sleep", ["30"])
         let runningSession = core.sessions[running["id"] as! String]!
         defer {
             runningSession.cancel()
-            let deadline = Date().addingTimeInterval(4)
-            while Date() < deadline {
-                runningSession.lock.lock()
-                let ended = runningSession.exitCode != nil
-                runningSession.lock.unlock()
-                if ended { break }
-                Thread.sleep(forTimeInterval: 0.02)
-            }
+            try? waitForExit(runningSession)
         }
 
         let recent = try probe(root.path)
@@ -96,10 +133,17 @@ struct HistoryCapacity {
         try requireState(oldestReport, "reported")
         _ = try probe(root.path)
         try requireReclaimed(oldestReport)
+        _ = try probe(root.path)
+        try requireReclaimed(silent)
+        _ = try probe(root.path)
+        try requireReclaimed(early)
         try requireState(finishedProbe, "succeeded")
         let replacementReport = try report()
         try requireReclaimed(finishedProbe)
         try requireState(expired, "expired")
+        try reject("Only pending or blocked requests can be denied") {
+            _ = try call("POST", route(expired) + "/deny", ["fingerprint": expired["fingerprint"]!])
+        }
         try requireState(blocked, "blocked")
         try requireState(running, "running")
         try requireState(recent, "pending")
@@ -108,12 +152,12 @@ struct HistoryCapacity {
         try require(remaining?.first?["data"] as? String == Data("retained output".utf8).base64EncodedString(),
                     "Capacity handling lost unacknowledged output")
 
-        now += 1
+        clock.advance(1)
         let finalCursor = completion["next"] as! Int
         let acknowledged = try poll(output, after: finalCursor)
         try require((acknowledged["events"] as? [[String: Any]])?.isEmpty == true, "Final output was not acknowledged")
         try reject("Request limit reached") { _ = try probe(root.path) }
-        now += 600
+        clock.advance(600)
         _ = try probe(root.path)
         try requireReclaimed(expired)
         try requireState(output, "succeeded")
