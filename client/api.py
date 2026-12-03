@@ -49,6 +49,8 @@ class Client:
             host = urllib.parse.unquote(parsed.hostname or "", errors="strict")
             if "[" in parsed.netloc:
                 ipaddress.IPv6Address(host)
+            else:
+                host = host.encode("idna").decode("ascii")
         except ValueError as error:
             raise APIError(origin_error) from error
         authority = parsed.netloc
