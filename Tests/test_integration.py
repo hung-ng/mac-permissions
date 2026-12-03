@@ -748,6 +748,74 @@ except (mpctl.APIError, OSError, ValueError) as error:
         finally:
             if process.poll() is None:process.kill();process.wait()
 
+    def test_read_fixture_releases_repeated_stalled_polls(self):
+        upstream_port = self.port
+        folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-repeated-polls"
+        folder.mkdir()
+        marker = folder / "probe.txt"
+        marker.write_bytes(b"read after stalled polls\n")
+        request = {}
+        stalled = []
+        closed = [threading.Event() for _ in range(3)]
+        lock = threading.Lock()
+        stop = threading.Event()
+        cli = "import mpctl\nimport sys\nmpctl.RECONNECT_WINDOW = .5\nsys.exit(mpctl.main())"
+
+        class RepeatedStalls(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                _, status, payload = forward_to_helper(self, upstream_port)
+                stall = None
+                with lock:
+                    if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                        request.update(json.loads(payload))
+                    if (self.command == "GET" and self.path == "/v1/requests/" + request.get("id", "")
+                            and status == 200 and len(stalled) < len(closed)):
+                        stall = closed[len(stalled)]
+                        stalled.append(self.path)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload) if stall is None else 65_536))
+                self.end_headers()
+                if stall is None:
+                    self.wfile.write(payload)
+                    return
+                try:
+                    while not stop.wait(.03):
+                        self.wfile.write(b" ")
+                except (BrokenPipeError, ConnectionResetError):
+                    stall.set()
+
+            do_GET = do_POST = relay
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), RepeatedStalls) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, "-c", cli, "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                           "--token-file", self.state / "launcher.token", "read-fixture", marker]
+                env = dict(os.environ, PYTHONPATH=str(ROOT / "client"))
+                with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as process:
+                    try:
+                        for dropped in closed:
+                            self.assertTrue(dropped.wait(4), "A timed-out poll left its connection open")
+                        self.assertIsNone(process.poll())
+                        self.approve(request)
+                        out, err = process.communicate(timeout=4)
+                        self.assertEqual(0, process.returncode, err)
+                        self.assertEqual(marker.read_bytes(), out)
+                        self.assertEqual(["/v1/requests/" + request["id"]] * len(closed), stalled)
+                    finally:
+                        stop.set()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
+
     def test_15_read_reconnects_after_helper_restart_with_fresh_approval(self):
         folder=pathlib.Path(self.temp.name)/'MacPermissionsFixture-reconnect';folder.mkdir()
         marker=folder/'probe.txt';marker.write_bytes(b'mac-permissions disposable fixture\n');marker.chmod(0)
