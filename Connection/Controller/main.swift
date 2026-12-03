@@ -108,9 +108,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             connected = false
             profileToSave = nil
         }
-        if persist { try makeImportedFilePrivate(path) }
-        let data = try privateData(path)
-        let profile = try ConnectionProfile(data: data)
+        let (data, profile) = try ConnectionProfile.read(path, forImport: persist)
         guard let html = Bundle.main.url(forResource: "controller", withExtension: "html") else { try connectionFail("Missing controller interface") }
         let page = try String(contentsOf: html, encoding: .utf8)
         let newClient = PinnedClient(profile: profile)
