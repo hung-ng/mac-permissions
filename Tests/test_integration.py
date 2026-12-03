@@ -688,6 +688,69 @@ class Integration(unittest.TestCase):
                 self.assertEqual(state, result["state"])
                 self.assertEqual(code, result.get("exitCode"))
 
+    def test_cli_recovers_recorded_actions_after_lost_replies(self):
+        upstream_port = self.port
+        traffic = []
+        action_route = None
+        stale_view = None
+
+        class DropActionReply(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                nonlocal stale_view
+                _, status, payload = forward_to_helper(self, upstream_port)
+                traffic.append((self.command, self.path))
+                if self.command == "POST" and self.path == action_route and status == 200:
+                    self.close_connection = True
+                    return
+                if (stale_view is not None and self.command == "GET" and
+                        self.path + "/approve" == action_route and ("POST", action_route) in traffic):
+                    payload = json.dumps(stale_view).encode()
+                    stale_view = None
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = relay
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropActionReply) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for action, state in (("approve", "succeeded"), ("deny", "denied"),
+                                      ("retry", "blocked"), ("cancel", "cancelled")):
+                    with self.subTest(action=action):
+                        path = self.temp.name + "/missing" if action == "retry" else self.temp.name
+                        request = self.owner.call("POST", "/v1/requests", {"operation": "probe", "path": path})
+                        if action == "retry":
+                            request = self.approve(request)
+                            self.assertEqual("blocked", request["state"])
+                        route = "/v1/requests/" + request["id"]
+                        action_route = route + "/" + action
+                        stale_view = request if action == "approve" else None
+                        traffic.clear()
+                        token = "launcher.token" if action == "cancel" else "owner.token"
+                        command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                                   "--token-file", self.state / token, action, request["id"]]
+                        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(1, traffic.count(("POST", action_route)))
+                        actual = self.owner.call("GET", route)
+                        self.assertEqual(state, actual["state"])
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        expected = {"ok": True} if action in ("deny", "cancel") else actual
+                        self.assertEqual(expected, json.loads(result.stdout))
+                        if action == "approve":
+                            self.assertIsNone(stale_view)
+                            self.assertEqual(3, traffic.count(("GET", route)))
+                        if action == "retry":
+                            self.assertGreater(actual["result"]["time"], request["result"]["time"])
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
+
     def test_17_repeated_cancel_records_one_decision(self):
         request = self.submit(["-c", "raise AssertionError('should not run')"])
         route = "/v1/requests/" + request["id"]

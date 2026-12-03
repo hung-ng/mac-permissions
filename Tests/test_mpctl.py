@@ -11,8 +11,58 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
-from mpctl import (APIError, Unavailable, acknowledge_output, read_existing_request, recover_submission, run,
-                   send_input, submit_fixture_read)
+from mpctl import (APIError, Unavailable, acknowledge_output, perform_request_action, read_existing_request,
+                   recover_submission, run, send_input, submit_fixture_read)
+
+
+class RequestActions(unittest.TestCase):
+    def setUp(self):
+        self.client = mock.Mock()
+        self.request_id = "6ec81331-a0e8-437a-a886-d2f1e3a01eef"
+        self.route = "/v1/requests/" + self.request_id
+        self.request = {"id": self.request_id, "fingerprint": "a" * 64, "state": "pending"}
+        capture = mock.patch.object(sys, "stderr", io.StringIO())
+        capture.start()
+        self.addCleanup(capture.stop)
+
+    def test_leaves_a_definitive_rejection_to_the_helper(self):
+        rejection = APIError("Approval expired or already used", 409)
+        self.client.call.side_effect = [self.request, rejection]
+        with self.assertRaises(APIError) as failure:
+            perform_request_action(self.client, self.request_id, "approve")
+        self.assertIs(rejection, failure.exception)
+        self.assertEqual(2, self.client.call.call_count)
+
+    def test_malformed_acknowledgement_is_checked_against_history(self):
+        self.client.call.side_effect = [self.request, {"ok": "true"}, dict(self.request, state="denied")]
+        self.assertEqual({"ok": True}, perform_request_action(self.client, self.request_id, "deny"))
+        self.assertEqual([
+            mock.call("GET", self.route),
+            mock.call("POST", self.route + "/deny", {"fingerprint": self.request["fingerprint"]}),
+            mock.call("GET", self.route, timeout=2),
+        ], self.client.call.call_args_list)
+
+    def test_does_not_accept_an_approval_recorded_before_the_action(self):
+        self.client.call.side_effect = [dict(self.request, state="succeeded"), Unavailable("Reply lost")]
+        with self.assertRaisesRegex(Unavailable, "prior state was succeeded"):
+            perform_request_action(self.client, self.request_id, "approve")
+        self.assertEqual(2, self.client.call.call_count)
+
+    def test_rejects_a_different_fingerprint_during_recovery(self):
+        self.client.call.side_effect = [self.request, Unavailable("Reply lost"),
+                                        dict(self.request, fingerprint="b" * 64, state="succeeded")]
+        with self.assertRaisesRegex(Unavailable, "did not return matching request evidence"):
+            perform_request_action(self.client, self.request_id, "approve")
+        self.assertEqual(3, self.client.call.call_count)
+
+    def test_retry_requires_a_new_result_when_it_stays_blocked(self):
+        blocked = dict(self.request, state="blocked", result={"time": 100.0, "errno": 1})
+        malformed = dict(blocked, result={"time": float("inf"), "errno": 1})
+        self.client.call.side_effect = [blocked, Unavailable("Reply lost"), malformed]
+        with mock.patch("mpctl.bounded_request_lookup", side_effect=lambda lookup, *args, **options: lookup(timeout=2)):
+            with self.assertRaisesRegex(Unavailable, "Could not confirm retry"):
+                perform_request_action(self.client, self.request_id, "retry")
+        self.assertEqual(["GET", "POST", "GET"], [call.args[0] for call in self.client.call.call_args_list])
 
 
 class RunCLI(unittest.TestCase):

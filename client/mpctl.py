@@ -17,6 +17,12 @@ import uuid
 from api import APIError, InvalidResponse, Unavailable, Client, default_token
 
 RECONNECT_WINDOW = 10
+REQUEST_ACTION_STATES = {
+    "approve": (("pending",), ("running", "succeeded", "blocked", "failed")),
+    "deny": (("pending", "blocked"), ("denied",)),
+    "retry": (("blocked",), ("succeeded", "blocked")),
+    "cancel": (("pending", "blocked", "running"), ("cancelled",)),
+}
 
 
 class SubmissionInterrupted(Exception):
@@ -27,7 +33,11 @@ def connection_interrupted(error):
     return isinstance(error, Unavailable) or error.status in (502, 503, 504)
 
 
-def retry_session_operation(operation, *, interrupted=None, deadline=None):
+def reply_unavailable(error):
+    return connection_interrupted(error) or isinstance(error, InvalidResponse)
+
+
+def retry_session_operation(operation, *, interrupted=None, deadline=None, report_reconnect=True):
     recover_until = None
     last_error = None
     while True:
@@ -49,12 +59,13 @@ def retry_session_operation(operation, *, interrupted=None, deadline=None):
                 recover_until = time.monotonic() + RECONNECT_WINDOW
                 if deadline is not None:
                     recover_until = min(recover_until, deadline)
-                print("Helper connection interrupted. Waiting for the same request.", file=sys.stderr)
+                if report_reconnect:
+                    print("Helper connection interrupted. Waiting for the same request.", file=sys.stderr)
             remaining = recover_until - time.monotonic()
             if remaining > 0:
                 time.sleep(min(.2, remaining))
         else:
-            if recover_until is not None and (interrupted is None or not interrupted.is_set()):
+            if report_reconnect and recover_until is not None and (interrupted is None or not interrupted.is_set()):
                 print("Reconnected to the same request.", file=sys.stderr)
             return value
 
@@ -69,31 +80,21 @@ def has_request_id(request):
     return isinstance(request_id, str) and bool(request_id)
 
 
-def recover_submission(client, submission_id):
-    path = "/v1/requests?submissionID=" + submission_id
+def bounded_request_lookup(lookup, timeout_message, *, report_reconnect=True):
     deadline = time.monotonic() + RECONNECT_WINDOW
     stopped = threading.Event()
     outcome = queue.SimpleQueue()
-    timeout_message = "Timed out looking up the submitted request."
 
-    def lookup(**options):
+    def attempt(**_options):
         remaining = deadline - time.monotonic()
         if stopped.is_set() or remaining <= 0:
             raise Unavailable(timeout_message)
-        options["timeout"] = min(2, remaining)
-        try:
-            request = client.call("GET", path, **options)
-        except APIError as error:
-            if error.status == 409 and str(error) == "Unknown submission":
-                raise Unavailable(str(error), error.status) from error
-            raise
-        if request.get("submissionID") != submission_id or not has_request_id(request):
-            raise APIError("The helper did not return the matching submission.")
-        return request
+        return lookup(timeout=min(2, remaining))
 
     def find_request():
         try:
-            request = retry_session_operation(lookup, interrupted=stopped, deadline=deadline)
+            request = retry_session_operation(attempt, interrupted=stopped, deadline=deadline,
+                                              report_reconnect=report_reconnect)
         except Exception as failure:
             outcome.put(failure)
         else:
@@ -110,6 +111,86 @@ def recover_submission(client, submission_id):
     if isinstance(result, Exception):
         raise result
     return result
+
+
+def recover_submission(client, submission_id):
+    path = "/v1/requests?submissionID=" + submission_id
+
+    def lookup(**options):
+        try:
+            request = client.call("GET", path, **options)
+        except APIError as error:
+            if error.status == 409 and str(error) == "Unknown submission":
+                raise Unavailable(str(error), error.status) from error
+            raise
+        if request.get("submissionID") != submission_id or not has_request_id(request):
+            raise APIError("The helper did not return the matching submission.")
+        return request
+
+    return bounded_request_lookup(lookup, "Timed out looking up the submitted request.")
+
+
+def has_new_attempt(before, current):
+    before_result, current_result = before.get("result"), current.get("result")
+    if not isinstance(before_result, dict) or not isinstance(current_result, dict):
+        return False
+    previous_time, current_time = before_result.get("time"), current_result.get("time")
+    return (type(previous_time) in (int, float) and type(current_time) in (int, float)
+            and 0 < previous_time < current_time < float("inf"))
+
+
+def perform_request_action(client, request_id, action):
+    request_id = str(uuid.UUID(request_id))
+    route = "/v1/requests/" + request_id
+    before = None
+    fingerprint = None
+    body = {}
+    if action != "cancel":
+        before = client.call("GET", route)
+        fingerprint = before.get("fingerprint")
+        if before.get("id") != request_id or not isinstance(fingerprint, str) or not fingerprint:
+            raise InvalidResponse("The helper did not return the matching request and fingerprint.")
+        body["fingerprint"] = fingerprint
+
+    initial_states, outcome_states = REQUEST_ACTION_STATES[action]
+    returns_acknowledgement = action in ("cancel", "deny")
+
+    def matches_request(value):
+        return value.get("id") == request_id and (fingerprint is None or value.get("fingerprint") == fingerprint)
+
+    try:
+        response = client.call("POST", route + "/" + action, body)
+        if returns_acknowledgement:
+            confirmed = response.get("ok") is True
+        else:
+            confirmed = matches_request(response) and response.get("state") in outcome_states
+        if not confirmed:
+            raise InvalidResponse("The helper returned an invalid action response.")
+        return response
+    except APIError as error:
+        if not reply_unavailable(error):
+            raise
+        if before is not None and before.get("state") not in initial_states:
+            raise Unavailable(f"Could not confirm {action} for request {request_id}. "
+                              f"The prior state was {before.get('state')}.") from error
+
+    def lookup(**options):
+        current = client.call("GET", route, **options)
+        state = current.get("state")
+        if not matches_request(current) or not isinstance(state, str):
+            raise InvalidResponse("The helper did not return matching request evidence.")
+        if state in outcome_states:
+            if action != "retry" or state != "blocked" or has_new_attempt(before, current):
+                return {"ok": True} if returns_acknowledgement else current
+        if state in initial_states:
+            raise Unavailable(f"The helper still reports {state}.")
+        raise APIError(f"The helper recorded {state}.")
+
+    print(f"Reply to {action} unavailable. Checking request {request_id}.", file=sys.stderr)
+    try:
+        return bounded_request_lookup(lookup, "Timed out looking up the action outcome.", report_reconnect=False)
+    except APIError as error:
+        raise Unavailable(f"Could not confirm {action} for request {request_id}. {error}") from error
 
 
 def send_input(client, path, data, sequence, interrupted):
@@ -150,7 +231,7 @@ def submit_fixture_read(client, path):
             raise InvalidResponse("The helper did not return a request ID.")
         return request
     except APIError as error:
-        if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+        if not reply_unavailable(error):
             raise
     print(f"Read request reply unavailable. Looking up submission {submission_id}", file=sys.stderr)
     try:
@@ -275,7 +356,7 @@ def run(client, options):
                 try:
                     client.call("POST", route + "/cancel", {})
                 except APIError as error:
-                    if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+                    if not reply_unavailable(error):
                         break
                 else:
                     cancel_sent = True
@@ -340,7 +421,7 @@ def run(client, options):
             # The signal can interrupt the inner cleanup before it clears this flag.
             submitting = False
         except APIError as error:
-            if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+            if not reply_unavailable(error):
                 raise
         if request is None:
             reason = "Launch interrupted." if interrupted.is_set() else "Launch reply unavailable."
@@ -459,11 +540,10 @@ def main():
             operation = "read-fixture" if options.fixture_read else "probe"
             request = client.call("POST", "/v1/requests", dict(operation=operation, path=os.path.abspath(options.path)))
             dump(wait_request(client, request) if options.wait else request)
-    elif options.action in ("get", "cancel"):
-        dump(client.call("GET" if options.action == "get" else "POST", "/v1/requests/" + options.id + ("/cancel" if options.action == "cancel" else ""), {} if options.action == "cancel" else None))
+    elif options.action == "get":
+        dump(client.call("GET", "/v1/requests/" + options.id))
     else:
-        request = client.call("GET", "/v1/requests/" + options.id)
-        dump(client.call("POST", "/v1/requests/" + options.id + "/" + options.action, dict(fingerprint=request["fingerprint"])))
+        dump(perform_request_action(client, options.id, options.action))
     return 0
 
 
