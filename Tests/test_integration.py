@@ -349,6 +349,14 @@ class Integration(unittest.TestCase):
         self.assertEqual(0, local.returncode, local.stderr)
         self.assertEqual(0, json.loads(local.stdout)["errno"])
 
+    def test_20_pty_can_be_cancelled_immediately_after_approval(self):
+        request = self.submit(["10"], executable="/bin/sleep", tty=True)
+        route = "/v1/requests/" + request["id"]
+        self.approve(request)
+        self.launcher.call("POST", route + "/cancel", {})
+        self.assertEqual(143, self.output(request, timeout=4)[2]["exitCode"])
+        self.assertEqual("cancelled", self.owner.call("GET", route)["state"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
