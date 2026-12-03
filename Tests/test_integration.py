@@ -92,6 +92,41 @@ class Integration(unittest.TestCase):
         self.launcher.call("POST", route + "/cancel", {})
         self.fail("Target did not complete")
 
+    def test_owner_history_cursor_survives_new_requests_and_browser_forwarding(self):
+        spec = dict(operation="probe", path=self.temp.name)
+        older = self.owner.call("POST", "/v1/requests", spec)
+        newer = self.owner.call("POST", "/v1/requests", spec)
+        first = self.owner.call("GET", "/v1/requests?limit=1")
+        self.assertEqual([newer["id"]], [item["id"] for item in first["requests"]])
+        self.assertEqual(newer["id"], first["nextBefore"])
+
+        latest = self.owner.call("POST", "/v1/requests", spec)
+        route = "?limit=1&before=" + first["nextBefore"]
+        next_page = self.owner.call("GET", "/v1/requests" + route)
+        self.assertEqual([older["id"]], [item["id"] for item in next_page["requests"]])
+        self.assertEqual(first["requestCount"] + 1, next_page["requestCount"])
+        self.assertEqual([latest["id"]], [item["id"] for item in self.owner.call(
+            "GET", "/v1/requests?limit=1&before=00000000-0000-4000-8000-000000000000")["requests"]])
+        with self.assertRaisesRegex(APIError, "Invalid request history cursor"):
+            self.owner.call("GET", "/v1/requests?limit=1&before=invalid")
+        with self.assertRaisesRegex(APIError, "limit must be between 1 and 50"):
+            self.owner.call("GET", "/v1/requests?limit=51")
+        with self.assertRaises(APIError):
+            self.launcher.call("GET", "/v1/requests" + route)
+
+        command = [sys.executable, ROOT / "client/controller.py", "--endpoint", self.endpoint, "--port", "0",
+                   "--token-file", self.state / "owner.token"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.log, text=True) as browser:
+            try:
+                line = browser.stdout.readline()
+                origin, key = line.removeprefix("Controller: ").strip().split("/#")
+                request = urllib.request.Request(origin + "/api/requests" + route,
+                                                 headers={"Authorization": "Bearer " + key})
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    self.assertEqual(next_page, json.load(response))
+            finally:
+                self.stop_helper(browser)
+
     def test_01_roles_and_fingerprint(self):
         request = self.submit(["-c", "print('approved')"])
         for action in ("approve", "retry", "deny"):

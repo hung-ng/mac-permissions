@@ -79,10 +79,20 @@ struct ConnectionCheck {
     let certificateSHA256: String
     let status: [String: Any]
     let requests: [[String: Any]]
+    let requestCount: Int
+    let before: String?
+    let nextBefore: String?
+
+    var snapshot: [String: Any] {
+        var value: [String: Any] = ["status": status, "requests": requests]
+        value["before"] = before
+        value["nextBefore"] = nextBefore
+        return value
+    }
 
     var summary: [String: Any] {
         ["connected": true, "endpoint": endpoint.absoluteString, "certificateSHA256": certificateSHA256,
-         "helper": status, "requestCount": requests.count]
+         "helper": status, "requestCount": requestCount]
     }
 }
 
@@ -155,12 +165,22 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
         }.resume()
         lifecycle.unlock()
     }
-    func check(completion: @escaping (Result<ConnectionCheck, Error>) -> Void) {
+    func check(before: String? = nil, completion: @escaping (Result<ConnectionCheck, Error>) -> Void) {
+        let route: String
+        if let before {
+            guard let cursor = UUID(uuidString: before) else {
+                completion(.failure(ConnectionFailure.message("Invalid request history cursor")))
+                return
+            }
+            route = "/v1/requests?limit=20&before=" + cursor.uuidString.lowercased()
+        } else {
+            route = "/v1/requests?limit=20"
+        }
         call("GET", "/v1/status") { result in
             switch result {
             case .failure(let error): completion(.failure(error))
             case .success(let status):
-                self.call("GET", "/v1/requests") { owner in
+                self.call("GET", route) { owner in
                     switch owner {
                     case .failure(let error): completion(.failure(ConnectionFailure.message("Owner view unavailable: \(error). Export an owner connection file from the mini.")))
                     case .success(let ownerView):
@@ -169,7 +189,9 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
                             return
                         }
                         completion(.success(ConnectionCheck(endpoint: self.profile.endpoint,
-                            certificateSHA256: self.profile.certificateSHA256, status: status, requests: requests)))
+                            certificateSHA256: self.profile.certificateSHA256, status: status, requests: requests,
+                            requestCount: ownerView["requestCount"] as? Int ?? requests.count,
+                            before: ownerView["before"] as? String, nextBefore: ownerView["nextBefore"] as? String)))
                     }
                 }
             }

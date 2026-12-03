@@ -52,14 +52,14 @@ class PrepareConnection(unittest.TestCase):
             routes.append(request.selector)
             if request.selector == "/v1/status":
                 return io.BytesIO(json.dumps({"helper": {"sha256": helper_hash}}).encode())
-            self.assertEqual(request.selector, "/v1/requests")
+            self.assertEqual(request.selector, "/v1/requests?limit=1")
             replacement.replace(token_path)
             return io.BytesIO(b'{"requests":[]}')
 
         with mock.patch("urllib.request.OpenerDirector.open", autospec=True, side_effect=helper_response):
             _, profile, _ = prepare_connection.prepare(*self.arguments)
         connection = json.loads(profile.read_bytes())
-        self.assertEqual(routes, ["/v1/status", "/v1/requests"])
+        self.assertEqual(routes, ["/v1/status", "/v1/requests?limit=1"])
         self.assertEqual(connection["ownerToken"], authenticated_token)
         self.assertEqual(connection["helperSHA256"], helper_hash)
 
