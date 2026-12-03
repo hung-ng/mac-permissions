@@ -19,31 +19,57 @@ int mp_spawn(const char *path, char *const argv[], char *const envp[], const cha
              int tty, int rows, int cols, pid_t *pid, int *input, int *output, int *error) {
     int in[2] = {-1,-1}, out[2] = {-1,-1}, err[2] = {-1,-1};
     if (tty) {
-        int master, slave;
+        int master, slave, ready[2];
         struct winsize ws = {.ws_row = rows, .ws_col = cols};
         if (openpty(&master, &slave, NULL, NULL, &ws) < 0) return errno;
         fcntl(master, F_SETFD, FD_CLOEXEC);
         fcntl(slave, F_SETFD, FD_CLOEXEC);
+        if (pipe(ready) < 0) {
+            int saved = errno;
+            close(master);
+            close(slave);
+            return saved;
+        }
+        fcntl(ready[0], F_SETFD, FD_CLOEXEC);
+        fcntl(ready[1], F_SETFD, FD_CLOEXEC);
         int maxfd = getdtablesize();
         sigset_t empty;
         sigemptyset(&empty);
         pid_t child = fork();
         if (child == 0) {
             // Keep the child path to system calls until exec. No Swift or allocation here.
-            setsid();
-            if (ioctl(slave, TIOCSCTTY, 0) < 0 || chdir(cwd) < 0) _exit(126);
-            dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
-            for (int fd = 3; fd < maxfd; fd++) close(fd);
+            close(ready[0]);
+            if (setsid() < 0) _exit(126);
             sigprocmask(SIG_SETMASK, &empty, NULL);
             struct sigaction action = {.sa_handler = SIG_DFL};
             sigemptyset(&action.sa_mask);
             for (int number = 1; number < NSIG; number++) sigaction(number, &action, NULL);
+            // The parent can signal the new session once its group and handlers are ready.
+            ssize_t written;
+            do { written = write(ready[1], "1", 1); } while (written < 0 && errno == EINTR);
+            if (written != 1) _exit(126);
+            close(ready[1]);
+            if (ioctl(slave, TIOCSCTTY, 0) < 0 || chdir(cwd) < 0) _exit(126);
+            dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
+            for (int fd = 3; fd < maxfd; fd++) close(fd);
             execve(path, argv, envp);
             _exit(126);
         }
         int saved = errno;
         close(slave);
-        if (child < 0) { close(master); return saved; }
+        close(ready[1]);
+        if (child < 0) { close(ready[0]); close(master); return saved; }
+        char signal_ready;
+        ssize_t count;
+        do { count = read(ready[0], &signal_ready, 1); } while (count < 0 && errno == EINTR);
+        saved = errno;
+        close(ready[0]);
+        if (count < 0) {
+            kill(child, SIGKILL);
+            mp_wait(child);
+            close(master);
+            return saved;
+        }
         *pid = child; *output = master; *input = dup(master); *error = -1;
         fcntl(*input, F_SETFD, FD_CLOEXEC);
         return 0;
