@@ -38,6 +38,8 @@ def eventually(predicate, timeout=10):
 
 
 class Integration(unittest.TestCase):
+    expect_submission_lookup = True
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="mac-permissions-tests-")
@@ -417,7 +419,7 @@ class Integration(unittest.TestCase):
                         self.assertEqual(b"first\n" + data + b"second\n", out, err)
                         self.assertEqual(9, process.returncode, err)
                         self.assertGreaterEqual(err.count(b"Reconnected to the same request."), 2)
-                        if "submission" in dropped:
+                        if self.expect_submission_lookup:
                             self.assertIn(b"Launch reply unavailable.", err)
                     finally:
                         release.touch()
@@ -431,9 +433,12 @@ class Integration(unittest.TestCase):
         self.assertGreaterEqual(traffic.count(("GET", dropped["approval"])), 2)
         self.assertGreaterEqual(traffic.count(("GET", dropped["output"])), 2)
         self.assertFalse(any(method == "POST" and path.endswith("/cancel") for method, path in traffic))
-        if "submission" in dropped:
+        if self.expect_submission_lookup:
+            self.assertIn("submission", dropped)
             self.assertEqual("/v1/requests?submissionID=" + dropped["submission"], dropped["lookup"])
             self.assertGreaterEqual(traffic.count(("GET", dropped["lookup"])), 2)
+        else:
+            self.assertNotIn("submission", dropped)
         if sequenced:
             self.assertEqual({0, 1}, input_frames.keys())
             for frames in input_frames.values():

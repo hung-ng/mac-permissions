@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import pathlib
+import queue
 import shutil
 import signal
 import sys
@@ -49,7 +50,7 @@ def retry_session_operation(operation, *, interrupted=None, deadline=None):
             if remaining > 0:
                 time.sleep(min(.2, remaining))
         else:
-            if recover_until is not None:
+            if recover_until is not None and (interrupted is None or not interrupted.is_set()):
                 print("Reconnected to the same request.", file=sys.stderr)
             return value
 
@@ -62,9 +63,15 @@ def read_existing_request(client, path, *, interrupted=None, deadline=None):
 def recover_submission(client, submission_id):
     path = "/v1/requests?submissionID=" + submission_id
     deadline = time.monotonic() + RECONNECT_WINDOW
+    stopped = threading.Event()
+    outcome = queue.SimpleQueue()
+    timeout_message = "Timed out looking up the launch request."
 
     def lookup(**options):
-        options.setdefault("timeout", 2)
+        remaining = deadline - time.monotonic()
+        if stopped.is_set() or remaining <= 0:
+            raise Unavailable(timeout_message)
+        options["timeout"] = min(2, remaining)
         try:
             request = client.call("GET", path, **options)
         except APIError as error:
@@ -75,7 +82,25 @@ def recover_submission(client, submission_id):
             raise APIError("The helper did not return the matching submission.")
         return request
 
-    return retry_session_operation(lookup, deadline=deadline)
+    def find_request():
+        try:
+            request = retry_session_operation(lookup, interrupted=stopped, deadline=deadline)
+        except Exception as failure:
+            outcome.put(failure)
+        else:
+            outcome.put(request)
+
+    # Socket timeouts alone allow a response that arrives slowly to keep the lookup open.
+    threading.Thread(target=find_request, daemon=True).start()
+    try:
+        result = outcome.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        raise Unavailable(timeout_message) from None
+    finally:
+        stopped.set()
+    if isinstance(result, Exception):
+        raise result
+    return result
 
 
 def send_input(client, path, data, sequence, interrupted):

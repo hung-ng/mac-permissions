@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
-from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, run, send_input
+from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, recover_submission, run, send_input
 
 
 class RunCLI(unittest.TestCase):
@@ -96,6 +96,28 @@ class RunCLI(unittest.TestCase):
                 run(self.client, self.options)
         self.client.submit.assert_called_once()
         self.client.call.assert_called_once_with("GET", self.submission_lookup, timeout=2)
+
+    def test_submission_lookup_deadline_bounds_a_slow_response(self):
+        release = threading.Event()
+        completed = threading.Event()
+
+        def slow_lookup(*args, **options):
+            try:
+                release.wait(.7)
+                return {"id": "test-request", "submissionID": self.submission_id}
+            finally:
+                completed.set()
+
+        self.client.call.side_effect = slow_lookup
+        try:
+            with mock.patch("mpctl.RECONNECT_WINDOW", .1):
+                with self.assertRaisesRegex(Unavailable, "Timed out looking up the launch request"):
+                    recover_submission(self.client, self.submission_id)
+            self.assertFalse(completed.is_set())
+            self.client.call.assert_called_once()
+        finally:
+            release.set()
+            completed.wait(1)
 
     def test_missing_request_after_disconnect_ends_recovery_without_replay(self):
         self.client.call.side_effect = [Unavailable("Connection reset"),
