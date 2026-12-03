@@ -419,6 +419,7 @@ def probe(client, path, *, fixture_read, wait):
     def report(pending):
         request = pending.submit()
         dump(wait_request(client, request) if wait else request)
+        sys.stdout.flush()
         return pending.finish()
 
     return PathRequest(client, operation, path).run(report)

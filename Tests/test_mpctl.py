@@ -363,6 +363,16 @@ class RunCLI(unittest.TestCase):
         self.assertEqual([("POST", "/v1/requests"), ("POST", self.route + "/cancel")],
                          [entry.args[:2] for entry in self.client.call.call_args_list])
 
+    def test_probe_interrupted_while_flushing_its_receipt_cancels_pending_request(self):
+        request = {"id": "test-request", "state": "pending"}
+        self.client.call.side_effect = [request, {"ok": True}]
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(stdout, "flush", side_effect=lambda: signal.raise_signal(signal.SIGTERM)):
+            self.assertEqual(143, probe(self.client, "/fixture", fixture_read=False, wait=False))
+        self.assertEqual([("POST", "/v1/requests"), ("POST", self.route + "/cancel")],
+                         [entry.args[:2] for entry in self.client.call.call_args_list])
+
     def test_interrupt_during_submission_cancels_the_recovered_request(self):
         previous = signal.getsignal(signal.SIGINT)
 
