@@ -104,31 +104,36 @@ def run(client, options):
         previous[number] = signal.signal(number, cancel)
     saved_terminal = None
     input_stop = threading.Event()
+
+    def resize(_signum=None, _frame=None):
+        size = shutil.get_terminal_size((80, 24))
+        try:
+            client.call("POST", route + "/resize", dict(rows=size.lines, cols=size.columns))
+        except APIError:
+            pass
+
+    def feed():
+        try:
+            while not input_stop.is_set():
+                data = os.read(sys.stdin.fileno(), 32768)
+                client.call("POST", route + "/input", dict(data=base64.b64encode(data).decode(), eof=not data))
+                if not data:
+                    break
+        except (APIError, OSError):
+            pass
+
     try:
         value = wait_request(client, request)
-        if value["state"] != "running":
+        running = value["state"] == "running"
+        if not running and value.get("pid") is None:
             raise APIError("Launch did not start: " + value["state"])
-        if terminal and sys.stdin.isatty():
-            saved_terminal = termios.tcgetattr(sys.stdin.fileno())
-            tty.setraw(sys.stdin.fileno())
-        def resize(_signum=None, _frame=None):
-            size = shutil.get_terminal_size((80, 24))
-            try:
-                client.call("POST", route + "/resize", dict(rows=size.lines, cols=size.columns))
-            except APIError:
-                pass
-        if terminal:
-            previous[signal.SIGWINCH] = signal.signal(signal.SIGWINCH, resize)
-        def feed():
-            try:
-                while not input_stop.is_set():
-                    data = os.read(sys.stdin.fileno(), 32768)
-                    client.call("POST", route + "/input", dict(data=base64.b64encode(data).decode(), eof=not data))
-                    if not data:
-                        break
-            except (APIError, OSError):
-                pass
-        threading.Thread(target=feed, daemon=True).start()
+        if running:
+            if terminal and sys.stdin.isatty():
+                saved_terminal = termios.tcgetattr(sys.stdin.fileno())
+                tty.setraw(sys.stdin.fileno())
+            if terminal:
+                previous[signal.SIGWINCH] = signal.signal(signal.SIGWINCH, resize)
+            threading.Thread(target=feed, daemon=True).start()
         cursor = 0
         while True:
             result = client.call("GET", route + "/events?after=" + str(cursor))
