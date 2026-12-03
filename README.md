@@ -56,6 +56,8 @@ Use a private authenticated network such as Tailscale. The bridge uses TLS 1.3, 
 
 Transfer the app archive under `build/releases/` and the generated `.macpermissions` profile under `build/private-connection/` through a private channel. The archive contains the controller and a connection-check script. The profile contains the owner credential and must stay private.
 
+Run `shasum -a 256 -c SHA256SUMS.txt` from the release directory to check the archive. The unpacked `macbook-self-test.sh` looks for the app and profile beside the script.
+
 Open the controller on the other Mac and choose **Open connection file**. The controller checks the certificate and helper identity before enabling approvals. A changed certificate or helper binary requires reviewing the change and generating a new profile.
 
 For a Python controller on another computer, forward the helper's loopback port through an authenticated encrypted connection and pass the local endpoint and owner token file to `client/controller.py`. Keep the helper's plain HTTP listener off the public network.
