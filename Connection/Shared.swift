@@ -84,7 +84,9 @@ struct ConnectionCheck {
 
 final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     let profile: ConnectionProfile
-    lazy var session: URLSession = {
+    private let lifecycle = NSLock()
+    private var closed = false
+    private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
         configuration.httpCookieStorage = nil; configuration.urlCache = nil
@@ -93,7 +95,17 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()
     init(profile: ConnectionProfile) { self.profile = profile }
-    func close() { session.invalidateAndCancel() }
+    func close() {
+        lifecycle.lock()
+        if closed {
+            lifecycle.unlock()
+            return
+        }
+        closed = true
+        let session = self.session
+        lifecycle.unlock()
+        session.invalidateAndCancel()
+    }
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -119,6 +131,12 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
         request.httpMethod = method; request.setValue("Bearer " + profile.token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let body { do { request.httpBody = try encodedJSON(body) } catch { completion(.failure(error)); return } }
+        lifecycle.lock()
+        guard !closed else {
+            lifecycle.unlock()
+            completion(.failure(ConnectionFailure.message("The connection was closed.")))
+            return
+        }
         session.dataTask(with: request) { data, response, error in
             if let error { completion(.failure(ConnectionFailure.message("Connection failed: \(error.localizedDescription). Check Tailscale, the mini bridge, and the certificate profile."))); return }
             guard let response = response as? HTTPURLResponse, let data, data.count <= 8 * 1024 * 1024,
@@ -131,6 +149,7 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
             }
             completion(.success(value))
         }.resume()
+        lifecycle.unlock()
     }
     func check(completion: @escaping (Result<ConnectionCheck, Error>) -> Void) {
         call("GET", "/v1/status") { result in

@@ -338,10 +338,12 @@ class NativeConnection(unittest.TestCase):
         saved = self.changed_profile(name="Original pairing")
         bad_pin = self.changed_profile(name="Wrong helper", helperSHA256="0" * 64)
         wrong_role = self.changed_profile(name="Wrong role", ownerToken=(self.state / "launcher.token").read_text().strip())
+        malformed = self.changed_profile(version=0)
         valid = self.changed_profile(name="Verified pairing")
         original_digest = hashlib.sha256(saved.read_bytes()).hexdigest()
 
-        for candidate, error in ((bad_pin, "The helper binary changed"), (wrong_role, "Owner view unavailable")):
+        for candidate, error in ((bad_pin, "The helper binary changed"), (wrong_role, "Owner view unavailable"),
+                                 (malformed, "Invalid connection profile")):
             with self.subTest(error=error):
                 result = subprocess.run([self.controller, "--smoke", "--profile", candidate, "--smoke-saved-profile", saved],
                                         capture_output=True, text=True, timeout=15)
@@ -381,3 +383,24 @@ class NativeConnection(unittest.TestCase):
         self.assertTrue(json.loads(refreshed.stdout)["connected"])
         self.assertEqual(bridge_pid, self.bridge.pid)
         self.assertIsNone(self.bridge.poll())
+
+    def test_22_closed_client_rejects_followup_request_without_crashing(self):
+        probe = self.folder / "closed-client"
+        build = subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5",
+                                "-module-cache-path", BUILD_DIR / "connection-module-cache", ROOT / "Connection/Shared.swift",
+                                ROOT / "Tests/fixtures/closed_client.swift", "-o", probe],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, build.returncode, build.stderr)
+        result = subprocess.run([probe, self.profile], capture_output=True, text=True, timeout=20)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("The connection was closed.", result.stdout.strip())
+
+    def test_23_new_selection_supersedes_unverified_first_import(self):
+        saved = self.folder / "first-import.macpermissions"
+        malformed = self.changed_profile(version=0)
+        result = subprocess.run([self.controller, "--smoke", "--profile", self.profile, "--smoke-saved-profile", saved,
+                                 "--smoke-replacement-profile", malformed],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(1, result.returncode, result.stderr + result.stdout)
+        self.assertIn("Invalid connection profile", json.loads(result.stdout)["connectionFileStatus"])
+        self.assertFalse(saved.exists())
