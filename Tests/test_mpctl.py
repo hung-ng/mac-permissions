@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
+from api import Client
 from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, run, send_input
 
 
@@ -106,10 +107,32 @@ class RunCLI(unittest.TestCase):
             mock.call("POST", path, body, timeout=2),
         ])
 
-    def test_missing_sequence_acknowledgement_does_not_retry_input(self):
+    def test_invalid_sequence_acknowledgement_does_not_retry_input(self):
         self.client.call.return_value = {"ok": True, "nextSequence": True}
         with self.assertRaisesRegex(Unavailable, "did not acknowledge"):
             send_input(self.client, self.route + "/input", b"typed", 0, threading.Event())
+        self.client.call.assert_called_once()
+
+    def test_unreadable_sequence_acknowledgement_is_reported_as_uncertain(self):
+        with mock.patch("api.credential", return_value="a" * 64):
+            client = Client("http://127.0.0.1:43187", "unused")
+        with mock.patch.object(client.opener, "open", return_value=io.BytesIO(b"[]")) as reply:
+            with self.assertRaisesRegex(Unavailable, "Could not confirm delivery"):
+                send_input(client, self.route + "/input", b"typed", 0, threading.Event())
+        reply.assert_called_once()
+
+    def test_partial_input_write_is_reported_as_uncertain(self):
+        self.client.call.side_effect = APIError("The input frame was partially delivered", 409)
+        with self.assertRaisesRegex(Unavailable, "Could not confirm delivery"):
+            send_input(self.client, self.route + "/input", b"typed", 0, threading.Event())
+        self.client.call.assert_called_once()
+
+    def test_definite_closed_input_keeps_the_tool_running(self):
+        failure = APIError("Target input closed", 409)
+        self.client.call.side_effect = failure
+        with self.assertRaises(APIError) as raised:
+            send_input(self.client, self.route + "/input", b"typed", 0, threading.Event())
+        self.assertIs(failure, raised.exception)
         self.client.call.assert_called_once()
 
     def test_uncertain_input_is_reported_and_not_retransmitted(self):

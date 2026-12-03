@@ -220,6 +220,32 @@ class Integration(unittest.TestCase):
         stdout, stderr, final = self.output(request)
         self.assertEqual((b"first\x00second\xff", b"", 0), (stdout, stderr, final["exitCode"]))
 
+    def test_replayed_pty_eof_yields_one_eot(self):
+        script = (
+            'import os, select, tty\n'
+            'tty.setraw(0)\n'
+            'print("ready", flush=True)\n'
+            'first = os.read(0, 1)\n'
+            'extra = os.read(0, 64) if select.select([0], [], [], .7)[0] else b""\n'
+            'print((first + extra).hex(), flush=True)\n'
+        )
+        request = self.submit(["-c", script], tty=True)
+        self.approve(request)
+        route = "/v1/requests/" + request["id"]
+
+        def ready():
+            page = self.launcher.call("GET", route + "/events?after=0")
+            return any(b"ready" in base64.b64decode(item["data"]) for item in page["events"])
+
+        eventually(ready)
+        eof = {"data": "", "eof": True, "sequence": 0}
+        for _ in range(2):
+            self.assertEqual({"ok": True, "nextSequence": 1}, self.launcher.call("POST", route + "/input", eof))
+        output, stderr, result = self.output(request)
+        self.assertEqual([b"ready", b"04"], output.splitlines())
+        self.assertEqual(b"", stderr)
+        self.assertEqual(0, result["exitCode"])
+
     def test_04_cancel_process_group(self):
         request = self.submit(["-c", "import subprocess,time; subprocess.Popen(['/bin/sleep','60']); time.sleep(60)"])
         self.approve(request)
