@@ -333,3 +333,24 @@ class NativeConnection(unittest.TestCase):
         for _ in range(65):
             status, response = self.request("GET", "/v1/status")
             self.assertEqual(200, status, response.get("error"))
+
+    def test_20_replacement_profile_is_saved_only_after_verification(self):
+        saved = self.changed_profile(name="Original pairing")
+        bad_pin = self.changed_profile(name="Wrong helper", helperSHA256="0" * 64)
+        wrong_role = self.changed_profile(name="Wrong role", ownerToken=(self.state / "launcher.token").read_text().strip())
+        valid = self.changed_profile(name="Verified pairing")
+        original_digest = hashlib.sha256(saved.read_bytes()).hexdigest()
+
+        for candidate, error in ((bad_pin, "The helper binary changed"), (wrong_role, "Owner view unavailable")):
+            with self.subTest(error=error):
+                result = subprocess.run([self.controller, "--smoke", "--profile", candidate, "--smoke-saved-profile", saved],
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(error, json.loads(result.stdout)["error"])
+                self.assertEqual(original_digest, hashlib.sha256(saved.read_bytes()).hexdigest())
+
+        result = subprocess.run([self.controller, "--smoke", "--profile", valid, "--smoke-saved-profile", saved],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(0, result.returncode, result.stderr + result.stdout)
+        self.assertEqual(hashlib.sha256(valid.read_bytes()).hexdigest(), hashlib.sha256(saved.read_bytes()).hexdigest())
+        self.assertEqual(0o600, saved.stat().st_mode & 0o777)

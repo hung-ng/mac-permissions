@@ -58,7 +58,7 @@ Transfer the app archive and `SHA256SUMS.txt` from `build/releases/`, along with
 
 On the MacBook, run `shasum -a 256 -c SHA256SUMS.txt` beside the ZIP before extracting it. The unpacked `macbook-self-test.sh` looks for the app and profile beside the script. If you moved the app into `/Applications`, set `MAC_PERMISSIONS_APP="/Applications/Mac Permissions.app"` when running the script.
 
-Open the controller on the other Mac and choose **Open connection file**. The controller checks the certificate and helper identity before enabling approvals. A changed certificate or helper binary requires reviewing the change and generating a new profile.
+Open the controller on the other Mac and choose **Open connection file**. The controller verifies the certificate, helper identity, and owner access before saving the profile or enabling approvals. A changed certificate or helper binary requires reviewing the change and generating a new profile.
 
 For a Python controller on another computer, forward the helper's loopback port through an authenticated encrypted connection and pass the local endpoint and owner token file to `client/controller.py`. Keep the helper's plain HTTP listener off the public network.
 

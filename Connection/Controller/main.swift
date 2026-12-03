@@ -7,6 +7,7 @@ import Darwin
 umask(0o077)
 let args = CommandLine.arguments
 func option(_ key: String) -> String? { guard let index = args.firstIndex(of: key), index + 1 < args.count else { return nil }; return args[index + 1] }
+let smokeSavedProfilePath = args.contains("--smoke") ? option("--smoke-saved-profile") : nil
 
 final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
     var client: PinnedClient?
@@ -15,7 +16,9 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
     var caption: NSTextField!
     var connected = false
     var pendingProfile: String?
-    let saved = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/MacPermissionsController/connection.macpermissions")
+    private var profileToSave: Data?
+    let saved = URL(fileURLWithPath: smokeSavedProfilePath ?? NSHomeDirectory() + "/Library/Application Support/MacPermissionsController/connection.macpermissions")
+    let saveImportedProfiles = !args.contains("--smoke") || smokeSavedProfilePath != nil
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = WKWebViewConfiguration()
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "nativeAPI")
@@ -44,7 +47,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         window.center(); window.makeKeyAndOrderFront(nil)
         if !args.contains("--smoke") { NSApplication.shared.activate(ignoringOtherApps: true) }
         do {
-            if let path = option("--profile") ?? pendingProfile { try importProfile(path, persist: !args.contains("--smoke")) }
+            if let path = option("--profile") ?? pendingProfile { try importProfile(path, persist: saveImportedProfiles) }
             else if FileManager.default.fileExists(atPath: saved.path) { try importProfile(saved.path, persist: false) }
             else { showSetup("Open the private connection file from your mini. Tailscale must be connected on both Macs.") }
         } catch { showSetup(String(describing: error)) }
@@ -55,7 +58,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         guard let first = filenames.first else { return }
         // AppKit can deliver document events before applicationDidFinishLaunching.
         guard web != nil, caption != nil else { pendingProfile = first; sender.reply(toOpenOrPrint: .success); return }
-        do { try importProfile(first, persist: !args.contains("--smoke")); sender.reply(toOpenOrPrint: .success) }
+        do { try importProfile(first, persist: saveImportedProfiles); sender.reply(toOpenOrPrint: .success) }
         catch { showSetup(String(describing: error)); sender.reply(toOpenOrPrint: .failure) }
     }
     @objc func chooseProfile() {
@@ -64,29 +67,39 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         panel.allowedContentTypes = [UTType(filenameExtension: "macpermissions") ?? .json, .json]
         panel.beginSheetModal(for: window) { [self] response in
             guard response == .OK, let url = panel.url else { return }
-            do { try importProfile(url.path, persist: true) } catch { showSetup(String(describing: error)) }
+            do { try importProfile(url.path, persist: saveImportedProfiles) } catch { showSetup(String(describing: error)) }
         }
     }
     func showSetup(_ text: String) {
+        client?.close()
+        client = nil
+        profileToSave = nil
         connected = false; caption?.stringValue = text
         let page = "<!doctype html><html><meta name='viewport' content='width=device-width'><style>body{font:17px system-ui;background:#141819;color:#edf0e9;padding:48px;line-height:1.7}h1{font-size:32px}p{max-width:650px}</style><h1>Connect to your Mac mini</h1><p>Use Open connection file to import the private file from the mini. The app verifies the mini's TLS certificate and the approved helper binary before it allows actions.</p><p>Keep Tailscale connected on both Macs. You do not need Python, SSH, or Full Disk Access on this MacBook.</p></html>"
         web?.loadHTMLString(page, baseURL: nil)
     }
     func importProfile(_ path: String, persist: Bool) throws {
         if persist { try makeImportedFilePrivate(path) }
-        let profile = try ConnectionProfile(path: path)
+        let data = try privateData(path)
+        let profile = try ConnectionProfile(data: data)
+        guard let html = Bundle.main.url(forResource: "controller", withExtension: "html") else { try connectionFail("Missing controller interface") }
+        let page = try String(contentsOf: html, encoding: .utf8)
         let newClient = PinnedClient(profile: profile)
         client?.close(); client = newClient; connected = false
-        if persist {
-            let parent = saved.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let data = try privateData(path)
-            try data.write(to: saved, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
-        }
+        profileToSave = persist ? data : nil
         caption.stringValue = "\(profile.name) · \(profile.endpoint.absoluteString) · certificate \(profile.certificateSHA256.prefix(12))"
-        guard let html = Bundle.main.url(forResource: "controller", withExtension: "html") else { try connectionFail("Missing controller interface") }
-        web.loadHTMLString(try String(contentsOf: html, encoding: .utf8), baseURL: nil)
+        web.loadHTMLString(page, baseURL: nil)
+    }
+    private func saveProfile(_ data: Data) throws {
+        let parent = saved.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let staged = parent.appendingPathComponent(".connection-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try data.write(to: staged, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+        guard rename(staged.path, saved.path) == 0 else {
+            try connectionFail("Could not save the verified connection profile. \(String(cString: strerror(errno)))")
+        }
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         // The native API bridge is available only to our own static page.
@@ -107,8 +120,17 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
                     switch result {
                     case .failure(let error): self.connected = false; finish(.failure(error))
                     case .success(let check):
-                        self.connected = true
-                        finish(.success(["status": check.status, "requests": check.requests]))
+                        do {
+                            if let data = self.profileToSave {
+                                try self.saveProfile(data)
+                                self.profileToSave = nil
+                            }
+                            self.connected = true
+                            finish(.success(["status": check.status, "requests": check.requests]))
+                        } catch {
+                            self.connected = false
+                            finish(.failure(error))
+                        }
                     }
                 }
             }; return
