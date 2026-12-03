@@ -19,10 +19,13 @@ final class Session {
     let inputLock = NSLock()
     let started = Date().timeIntervalSince1970
     private var cancellationEscalation: DispatchGroup?
+    private let clock: () -> TimeInterval
+    private var retainedSince: TimeInterval?
 
-    init(id: String, spec: [String: Any]) throws {
+    init(id: String, spec: [String: Any], clock: @escaping () -> TimeInterval) throws {
         let terminal = spec["tty"] as? Bool ?? false
         self.id = id; self.spec = spec; tty = terminal
+        self.clock = clock
         let tool = spec["tool"] as! [String: Any], path = tool["path"] as! String
         let args = [spec["argv0"] as? String ?? path] + (spec["args"] as! [String])
         let env = (spec["env"] as! [String: String]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
@@ -67,8 +70,17 @@ final class Session {
                 lock.lock()
             }
             exitCode = Int(mp_wait(pid))
+            markHistoryFinished()
             lock.unlock()
         }
+    }
+    // Call with lock held after either the process exits or the output cursor advances.
+    private func markHistoryFinished() {
+        if retainedSince == nil, exitCode != nil, events.isEmpty { retainedSince = clock() }
+    }
+    func historyCompletionTime() -> TimeInterval? {
+        lock.lock(); defer { lock.unlock() }
+        return retainedSince
     }
     func append(_ data: Data, stream: String) {
         lock.lock(); defer { lock.unlock() }
@@ -89,6 +101,7 @@ final class Session {
                 bytes -= Data(base64Encoded: event["data"] as! String)!.count; return true
             }; return false
         }
+        markHistoryFinished()
         let batch = Array(events.prefix(32))
         let cursor = batch.last.map { ($0["seq"] as! Int) + 1 } ?? after
         var result: [String: Any] = ["id": id, "events": batch, "next": cursor, "pid": pid,

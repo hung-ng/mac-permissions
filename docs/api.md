@@ -36,7 +36,7 @@ The current release is not designed to defend against a hostile process changing
 The request ID is also the session ID.
 
 - `POST /v1/requests/{id}/input` accepts `{"data":"base64 bytes","eof":false}`. Frames are at most 64 KiB. Pipe EOF closes stdin. PTY EOF sends EOT.
-- `GET /v1/requests/{id}/events?after=0` returns sequenced base64 stdout/stderr chunks and the next cursor. Start at 0 and pass the returned `next` value on the following poll. That acknowledges earlier chunks. Poll with the final cursor after consuming the last batch, including when that batch reports completion. `mpctl run` does this automatically. There is one output consumer per session.
+- `GET /v1/requests/{id}/events?after=0` returns sequenced base64 stdout/stderr chunks and the next cursor. Start at 0 and pass the returned `next` value on the following poll. That acknowledges earlier chunks. Poll with the final cursor after consuming the last batch, including when that batch reports completion. `mpctl run` attempts this automatically and preserves the command result if the acknowledgement fails. There is one output consumer per session.
 - `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY.
 - `POST /v1/requests/{id}/cancel` cancels pending or blocked requests and sends SIGTERM to running tools' process groups, followed by SIGKILL after two seconds if needed. A repeated or late cancellation returns `{"ok":true}` and preserves the recorded outcome.
 
@@ -44,7 +44,7 @@ Completion includes the child's `exitCode`. A signal exit uses 128 plus the sign
 
 After the launched tool exits, the helper sends SIGTERM to its process group. If members keep an inherited output pipe open for two seconds, the helper sends SIGKILL.
 
-The output buffer holds at most 16 MiB of unacknowledged output. Overflow cancels the session and reports incomplete output. The helper retains at most 500 requests. When a new request or report needs room, the helper reclaims the oldest history that finished at least ten minutes earlier. Expired approvals age from their expiration time. A launched session starts aging after it finishes and the client acknowledges all its output. Pending approvals, blocked repairs, running tools, and unacknowledged output stay available. If nothing can be reclaimed, the helper declines the new request. Descendants that deliberately detach from the process group are outside cancellation guarantees. Detaching a process is also outside the tested permission path.
+The output buffer holds at most 16 MiB of unacknowledged output. Overflow cancels the session and reports incomplete output. The helper retains at most 500 requests. When a new request or report needs room, the helper reclaims the oldest history that finished at least ten minutes earlier. Expired approvals age from their expiration time. A launched session starts aging once the process has exited and all output has been acknowledged. Pending approvals, blocked repairs, running tools, and unacknowledged output stay available. If nothing can be reclaimed, the helper declines the new request. Descendants that deliberately detach from the process group are outside cancellation guarantees. Detaching a process is also outside the tested permission path.
 
 ## Report a real permission block
 

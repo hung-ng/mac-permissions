@@ -131,8 +131,14 @@ final class Core {
         let cutoff = clock() - Self.historyGrace
         var oldest: (time: TimeInterval, id: String)?
         for (id, request) in requests {
-            let expiration = request["state"] as? String == "pending" ? request["expires"] as? TimeInterval : nil
-            guard let finished = finishedHistory[id] ?? expiration, finished <= cutoff else { continue }
+            let finished: TimeInterval?
+            if let session = sessions[id] {
+                finished = session.historyCompletionTime()
+            } else {
+                let expiration = request["state"] as? String == "pending" ? request["expires"] as? TimeInterval : nil
+                finished = finishedHistory[id] ?? expiration
+            }
+            guard let finished, finished <= cutoff else { continue }
             if let oldest, oldest <= (finished, id) { continue }
             oldest = (finished, id)
         }
@@ -214,14 +220,7 @@ final class Core {
         let id = parts[2]
         if method == "GET", parts.count == 3 { return view(stored, owner: owner) }
         let action = parts.count == 4 ? parts[3] : ""
-        if method == "GET", action == "events", let session = sessions[id] {
-            let after = Int(query["after"] ?? "0") ?? -1
-            let result = try session.poll(after: after)
-            if result["complete"] as? Bool == true, result["next"] as? Int == after, finishedHistory[id] == nil {
-                finishedHistory[id] = clock()
-            }
-            return result
-        }
+        if method == "GET", action == "events", let session = sessions[id] { return try session.poll(after: Int(query["after"] ?? "0") ?? -1) }
         if method == "POST", action == "cancel" {
             let cancelled: Bool
             switch view(stored, owner: owner)["state"] as? String {
@@ -241,7 +240,8 @@ final class Core {
         guard method == "POST", owner, ["approve", "deny", "retry"].contains(action) else { try fail("Owner approval required or unsupported action") }
         guard body["fingerprint"] as? String == stored["fingerprint"] as? String else { try fail("Approval fingerprint does not match this operation") }
         if action == "deny" {
-            guard ["pending", "blocked"].contains(stored["state"] as? String ?? "") else { try fail("Only pending or blocked requests can be denied. Cancel a running tool to stop it.") }
+            let state = view(stored, owner: true)["state"] as? String ?? ""
+            guard ["pending", "blocked"].contains(state) else { try fail("Only pending or blocked requests can be denied. Cancel a running tool to stop it.") }
             setState("denied", for: id); audit("denied", id: id, fingerprint: stored["fingerprint"] as! String); return ["ok": true]
         }
         if action == "retry" {
@@ -258,7 +258,7 @@ final class Core {
             guard current["path"] as? String == tool["path"] as? String, current["sha256"] as? String == tool["sha256"] as? String else {
                 setState("tool-changed", for: id); try fail("Executable changed after request. Submit again and approve the updated binary.")
             }
-            let session = try Session(id: id, spec: spec); sessions[id] = session; requests[id]?["state"] = "running"
+            let session = try Session(id: id, spec: spec, clock: clock); sessions[id] = session; requests[id]?["state"] = "running"
             requests[id]?["pid"] = session.pid; requests[id]?["actualAncestry"] = session.observedAncestry
         } else {
             let path = spec["path"] as! String

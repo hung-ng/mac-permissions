@@ -73,6 +73,20 @@ def wait_request(client, request):
         time.sleep(.15)
 
 
+def acknowledge_output(client, route, cursor):
+    timeout = 1
+
+    def send():
+        try:
+            client.call("GET", route + "/events?after=" + str(cursor), timeout=timeout)
+        except APIError:
+            pass
+
+    acknowledgement = threading.Thread(target=send, daemon=True)
+    acknowledgement.start()
+    acknowledgement.join(timeout=timeout)
+
+
 def run(client, options):
     command = options.command
     if command and command[0] == "--":
@@ -143,10 +157,7 @@ def run(client, options):
             cursor = result["next"]
             if result.get("complete"):
                 if result["events"]:
-                    try:
-                        client.call("GET", route + "/events?after=" + str(cursor), timeout=1)
-                    except APIError:
-                        pass
+                    acknowledge_output(client, route, cursor)
                 if result.get("problem"):
                     print(result["problem"], file=sys.stderr)
                     return 74
