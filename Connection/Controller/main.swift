@@ -251,6 +251,56 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
     }
 }
 
+private extension PinnedClient {
+    func approveProbe(_ id: UUID, fingerprint: String,
+                      completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        let requestID = id.uuidString.lowercased()
+        let route = "/v1/requests/" + requestID
+
+        func hasProbeResult(_ value: [String: Any]) -> Bool {
+            guard value["id"] as? String == requestID, value["fingerprint"] as? String == fingerprint,
+                  let spec = value["spec"] as? [String: Any], spec["operation"] as? String == "probe",
+                  let result = value["result"] as? [String: Any],
+                  result["operation"] as? String == "open-readonly-no-content",
+                  let code = result["errno"] as? Int else { return false }
+            return value["state"] as? String == (code == 0 ? "succeeded" : "blocked")
+        }
+
+        func unconfirmed(_ error: Error) {
+            completion(.failure(ConnectionFailure.message("Could not confirm probe approval for \(requestID). \(error)")))
+        }
+
+        func recover(_ originalError: Error) {
+            call("GET", "/v1/status") { status in
+                switch status {
+                case .failure(let error): unconfirmed(error)
+                case .success:
+                    self.call("GET", route) { lookup in
+                        switch lookup {
+                        case .success(let value) where hasProbeResult(value): completion(.success(value))
+                        case .success: unconfirmed(originalError)
+                        case .failure(let error): unconfirmed(error)
+                        }
+                    }
+                }
+            }
+        }
+
+        call("POST", route + "/approve", body: ["fingerprint": fingerprint]) { approval in
+            switch approval {
+            case .success(let value) where hasProbeResult(value): completion(.success(value))
+            case .success: recover(ConnectionFailure.message("The mini returned an invalid probe result"))
+            case .failure(let error):
+                if let failure = error as? ConnectionFailure, case .responseUnavailable = failure {
+                    recover(error)
+                } else {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+}
+
 func headlessSelfTest(profilePath: String, probeOverride: String?) -> Never {
     do {
         let client = PinnedClient(profile: try ConnectionProfile(path: profilePath))
@@ -273,10 +323,13 @@ func headlessSelfTest(profilePath: String, probeOverride: String?) -> Never {
                     switch requestResult {
                     case .failure(let error): failure(error)
                     case .success(let request):
-                        guard let id = request["id"] as? String, let fingerprint = request["fingerprint"] as? String else {
+                        guard let rawID = request["id"] as? String, let id = UUID(uuidString: rawID),
+                              request["state"] as? String == "pending", let spec = request["spec"] as? [String: Any],
+                              spec["operation"] as? String == "probe", spec["path"] as? String == path,
+                              let fingerprint = request["fingerprint"] as? String else {
                             failure(ConnectionFailure.message("The mini returned an invalid probe request")); return
                         }
-                        client.call("POST", "/v1/requests/\(id)/approve", body: ["fingerprint": fingerprint]) { approvalResult in
+                        client.approveProbe(id, fingerprint: fingerprint) { approvalResult in
                             switch approvalResult {
                             case .failure(let error): failure(error)
                             case .success(let approval):
@@ -337,7 +390,7 @@ func headlessApprove(profilePath: String, requestID: String) -> Never {
                               let fingerprint = request["fingerprint"] as? String else {
                             finish(.failure(ConnectionFailure.message("Only a pending harmless probe can be approved by this test command"))); return
                         }
-                        client.call("POST", route + "/approve", body: ["fingerprint": fingerprint], completion: finish)
+                        client.approveProbe(uuid, fingerprint: fingerprint, completion: finish)
                     }
                 }
             }

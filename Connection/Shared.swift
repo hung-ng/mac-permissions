@@ -5,7 +5,12 @@ import Darwin
 
 enum ConnectionFailure: Error, CustomStringConvertible {
     case message(String)
-    var description: String { switch self { case .message(let value): return value } }
+    case responseUnavailable(String)
+    var description: String {
+        switch self {
+        case .message(let value), .responseUnavailable(let value): return value
+        }
+    }
 }
 func connectionFail(_ text: String) throws -> Never { throw ConnectionFailure.message(text) }
 func encodedJSON(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) }
@@ -152,10 +157,15 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
             return
         }
         session.dataTask(with: request) { data, response, error in
-            if let error { completion(.failure(ConnectionFailure.message("Connection failed: \(error.localizedDescription). Check Tailscale, the mini bridge, and the certificate profile."))); return }
+            if let error { completion(.failure(ConnectionFailure.responseUnavailable("Connection failed: \(error.localizedDescription). Check Tailscale, the mini bridge, and the certificate profile."))); return }
             guard let response = response as? HTTPURLResponse, let data, data.count <= 8 * 1024 * 1024,
-                  let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { completion(.failure(ConnectionFailure.message("Invalid server response"))); return }
-            guard response.statusCode == 200 else { completion(.failure(ConnectionFailure.message(value["error"] as? String ?? "Request rejected, HTTP \(response.statusCode)"))); return }
+                  let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { completion(.failure(ConnectionFailure.responseUnavailable("Invalid server response"))); return }
+            guard response.statusCode == 200 else {
+                let message = value["error"] as? String ?? "Request rejected, HTTP \(response.statusCode)"
+                let error: ConnectionFailure = [502, 503, 504].contains(response.statusCode)
+                    ? .responseUnavailable(message) : .message(message)
+                completion(.failure(error)); return
+            }
             if path == "/v1/status" {
                 guard let helper = value["helper"] as? [String: Any], helper["sha256"] as? String == self.profile.helperSHA256 else {
                     completion(.failure(ConnectionFailure.message("The helper binary changed. Review the update and export a new connection file on the mini."))); return
