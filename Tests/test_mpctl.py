@@ -424,9 +424,10 @@ class RunCLI(unittest.TestCase):
         with mock.patch("mpctl.time.sleep"), mock.patch.object(sys, "stderr", io.StringIO()):
             send_input(self.client, path, b"typed", 0, threading.Event())
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("POST", path, body),
-            mock.call("POST", path, body, timeout=2),
+            mock.call("POST", path, body, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("POST", path, body, abort=mock.ANY, timeout=mock.ANY),
         ])
+        self.assertLessEqual(self.client.call.call_args.kwargs["timeout"], 2)
 
     def test_invalid_sequence_acknowledgement_does_not_retry_input(self):
         self.client.call.return_value = {"ok": True, "nextSequence": True}
@@ -441,6 +442,12 @@ class RunCLI(unittest.TestCase):
             with self.assertRaisesRegex(Unavailable, "Could not confirm delivery"):
                 send_input(client, self.route + "/input", b"typed", 0, threading.Event())
         reply.assert_called_once()
+
+    def test_invalid_legacy_acknowledgement_is_reported_without_retry(self):
+        self.client.call.return_value = {"ok": False}
+        with self.assertRaisesRegex(Unavailable, "Could not confirm delivery of the input frame"):
+            send_input(self.client, self.route + "/input", b"typed", None, threading.Event())
+        self.client.call.assert_called_once()
 
     def test_partial_input_write_is_reported_as_uncertain(self):
         self.client.call.side_effect = APIError("The input frame was partially delivered", 409)
@@ -471,7 +478,8 @@ class RunCLI(unittest.TestCase):
                 run(self.client, self.options)
         self.assertEqual(self.client.call.call_args_list, [
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
-            mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
+            mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False},
+                      abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
             mock.call("POST", self.route + "/cancel", {}),
         ])
@@ -494,7 +502,8 @@ class RunCLI(unittest.TestCase):
             self.assertEqual(b"first\nsecond\n", stdout.buffer.getvalue())
         self.assertEqual(self.client.call.call_args_list, [
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
-            mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
+            mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False},
+                      abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=1", abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=2", timeout=1),
