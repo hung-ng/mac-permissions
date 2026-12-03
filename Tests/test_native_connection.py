@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import http.client
 import http.server
@@ -248,6 +249,13 @@ class NativeConnection(unittest.TestCase):
                     value = json.loads(payload)
                     value["helper"]["sha256"] = "0" * 64
                     payload = json.dumps(value).encode()
+                if behavior in ("Boolean errno", "different path") and self.path + "/approve" == approval_route:
+                    value = json.loads(payload)
+                    if behavior == "Boolean errno":
+                        value["result"]["errno"] = False
+                    else:
+                        value["result"]["path"] += "/other"
+                    payload = json.dumps(value).encode()
                 self.send_json(status, payload)
 
             def send_json(self, status, data):
@@ -279,7 +287,8 @@ class NativeConnection(unittest.TestCase):
                                 return False
                         wait_for(listening)
                         for behavior, path in (("recorded", self.folder), ("pending", self.folder),
-                                               ("blocked", self.folder / "missing"), ("changed helper", self.folder)):
+                                               ("blocked", self.folder / "missing"), ("changed helper", self.folder),
+                                               ("Boolean errno", self.folder), ("different path", self.folder)):
                             with self.subTest(behavior=behavior):
                                 traffic.clear()
                                 approval_route = None
@@ -302,11 +311,16 @@ class NativeConnection(unittest.TestCase):
                                     self.assertIn("Approval response unavailable", checked.stderr)
                                     self.assertEqual("pending", actual["state"])
                                     self.assertIn(("GET", request_route), traffic[index + 1:])
+                                elif behavior in ("Boolean errno", "different path"):
+                                    self.assertEqual("succeeded", actual["state"])
+                                    self.assertEqual(1, checked.returncode, checked.stdout)
+                                    self.assertEqual("", checked.stdout)
+                                    self.assertIn("Could not confirm probe approval", checked.stderr)
                                 else:
                                     self.assertEqual(int(behavior == "blocked"), checked.returncode, checked.stderr)
                                     result = json.loads(checked.stdout)
                                     self.assertEqual(actual, result["request"])
-                                    self.assertEqual(2 if behavior == "blocked" else 0, result["errno"])
+                                    self.assertEqual(errno.ENOENT if behavior == "blocked" else 0, result["errno"])
                     finally:
                         self.stop_app(bridge)
             finally:
