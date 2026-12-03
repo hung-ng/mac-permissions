@@ -69,7 +69,7 @@ def recover_submission(client, submission_id):
     deadline = time.monotonic() + RECONNECT_WINDOW
     stopped = threading.Event()
     outcome = queue.SimpleQueue()
-    timeout_message = "Timed out looking up the launch request."
+    timeout_message = "Timed out looking up the submitted request."
 
     def lookup(**options):
         remaining = deadline - time.monotonic()
@@ -136,35 +136,58 @@ def send_input(client, path, data, sequence, interrupted):
         raise Unavailable("The helper did not acknowledge the input sequence.")
 
 
+def submit_fixture_read(client, path):
+    submission_id = str(uuid.uuid4())
+    try:
+        request = client.call("POST", "/v1/requests",
+                              dict(operation="read-fixture", path=path, submissionID=submission_id))
+        if not isinstance(request.get("id"), str):
+            raise InvalidResponse("The helper did not return a request ID.")
+        return request
+    except APIError as error:
+        if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+            raise
+    print(f"Read request reply unavailable. Looking up submission {submission_id}", file=sys.stderr)
+    try:
+        return recover_submission(client, submission_id)
+    except APIError as error:
+        raise Unavailable(f"Could not confirm read submission {submission_id}: {error}") from error
+
+
 def read_fixture(client, path):
     request = None
     last_state = None
     try:
         while True:
+            # Check availability before sending a new read request.
+            route = "/v1/status" if request is None else "/v1/requests/" + request["id"]
             try:
+                value = client.call("GET", route)
+            except APIError as error:
+                if connection_interrupted(error):
+                    if last_state != "disconnected":
+                        print("Helper disconnected. Waiting for the same read operation to reconnect.", file=sys.stderr)
+                    last_state = "disconnected"
+                elif request is not None and error.status == 409 and str(error) == "Unknown route or request":
+                    request = None
+                    print("The previous request is no longer available. The same read needs fresh owner approval.", file=sys.stderr)
+                else:
+                    raise
+            else:
                 if request is None:
-                    request = client.call("POST", "/v1/requests", dict(operation="read-fixture", path=path))
+                    request = submit_fixture_read(client, path)
                     print("Waiting for owner approval of request " + request["id"], file=sys.stderr)
-                value = client.call("GET", "/v1/requests/" + request["id"])
+                    continue
                 state = value["state"]
                 if state == "succeeded":
-                    sys.stdout.buffer.write(base64.b64decode(value["result"]["data"])); sys.stdout.buffer.flush()
+                    sys.stdout.buffer.write(base64.b64decode(value["result"]["data"]))
+                    sys.stdout.buffer.flush()
                     return
                 if state not in ("pending", "blocked"):
                     raise APIError("Read did not succeed: " + state)
                 if state == "blocked" and last_state != state:
                     print("The real read is blocked. Repair macOS access and retry in the controller.", file=sys.stderr)
                 last_state = state
-            except Unavailable:
-                if last_state != "disconnected":
-                    print("Helper disconnected. Waiting for the same read operation to reconnect.", file=sys.stderr)
-                last_state = "disconnected"
-            except APIError as error:
-                if error.status == 409 and str(error) == "Unknown route or request":
-                    request = None
-                    print("The previous request is no longer available. The same read needs fresh owner approval.", file=sys.stderr)
-                else:
-                    raise
             time.sleep(.2)
     except BaseException:
         if request:

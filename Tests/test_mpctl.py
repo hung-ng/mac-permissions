@@ -193,7 +193,7 @@ class RunCLI(unittest.TestCase):
         self.client.call.side_effect = slow_lookup
         try:
             with mock.patch("mpctl.RECONNECT_WINDOW", .1):
-                with self.assertRaisesRegex(Unavailable, "Timed out looking up the launch request"):
+                with self.assertRaisesRegex(Unavailable, "Timed out looking up the submitted request"):
                     recover_submission(self.client, self.submission_id)
             self.assertFalse(completed.is_set())
             self.client.call.assert_called_once()
