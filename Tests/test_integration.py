@@ -1002,6 +1002,8 @@ class Integration(unittest.TestCase):
         launch_received = threading.Event()
         first_resize = threading.Event()
         first_reply_closed = threading.Event()
+        release_latest_reply = threading.Event()
+        duplicate_resize = threading.Event()
         stop_reply = threading.Event()
         sizes = []
 
@@ -1017,6 +1019,8 @@ class Integration(unittest.TestCase):
                 resize = self.command == "POST" and self.path == "/v1/requests/" + request.get("id", "") + "/resize"
                 if resize:
                     sizes.append(json.loads(body))
+                    if len(sizes) > 2:
+                        duplicate_resize.set()
                 slow = resize and status == 200 and len(sizes) == 1
                 if slow:
                     payload = b" " * 256 + payload
@@ -1033,6 +1037,8 @@ class Integration(unittest.TestCase):
                     except (BrokenPipeError, ConnectionResetError):
                         first_reply_closed.set()
                 else:
+                    if resize and len(sizes) == 2:
+                        release_latest_reply.wait(.4)
                     self.wfile.write(payload)
 
             do_GET = do_POST = relay
@@ -1097,12 +1103,16 @@ class Integration(unittest.TestCase):
                             process.send_signal(signal.SIGWINCH)
                         self.assertTrue(first_reply_closed.wait(3), "The CLI left the stalled resize connection open")
                         read_until(b"43x144", 3)
+                        process.send_signal(signal.SIGWINCH)
+                        release_latest_reply.set()
+                        self.assertFalse(duplicate_resize.wait(.3), "The CLI sent the same resize again after confirmation")
                         release.touch()
                         read_until(b"finished", 3)
                         _, err = process.communicate(timeout=3)
                         self.assertEqual(7, process.returncode, err)
                     finally:
                         stop_reply.set()
+                        release_latest_reply.set()
                         release.touch()
                         if process.poll() is None:
                             process.kill()
