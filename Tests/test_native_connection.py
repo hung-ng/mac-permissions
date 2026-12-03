@@ -425,21 +425,32 @@ class NativeConnection(unittest.TestCase):
         self.assertGreater(39 * payload_size, 8 * 1024 * 1024)
         self.assertEqual(503, self.request("GET", "/v1/requests")[0])
         seen = set()
+        ordered = []
         count = None
         path = "/v1/requests?limit=50"
         while path:
             status, page = self.request("GET", path)
             self.assertEqual(200, status, page.get("error"))
             self.assertLessEqual(len(json.dumps(page).encode()), 1024 * 1024 + 1024)
-            page_ids = {item["id"] for item in page["requests"]}
+            page_ids = [item["id"] for item in page["requests"]]
             self.assertTrue(page_ids)
-            self.assertFalse(seen & page_ids)
+            self.assertTrue(seen.isdisjoint(page_ids))
             seen.update(page_ids)
+            ordered.extend(page_ids)
             count = page["requestCount"]
             cursor = page.get("nextBefore")
             path = "/v1/requests?limit=50&before=" + cursor if cursor else None
         self.assertTrue(expected_ids <= seen)
         self.assertEqual(len(seen), count)
+
+        # The system Python cannot connect to the TLS 1.3 bridge. Exercise the CLI on the same helper.
+        cli = subprocess.run([sys.executable, ROOT / "client/mpctl.py", "--endpoint", self.owner.endpoint,
+                              "--token-file", self.state / "owner.token", "requests"],
+                             capture_output=True, text=True, timeout=25)
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        value = json.loads(cli.stdout)
+        self.assertEqual({"requests"}, value.keys())
+        self.assertEqual(ordered, [item["id"] for item in value["requests"]])
 
         check = self.check()
         self.assertEqual(0, check.returncode, check.stderr)
