@@ -17,6 +17,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
     var connected = false
     var pendingProfile: String?
     private var profileToSave: Data?
+    private var replacementClient: PinnedClient?
     let saved = URL(fileURLWithPath: smokeSavedProfilePath ?? NSHomeDirectory() + "/Library/Application Support/MacPermissionsController/connection.macpermissions")
     let saveImportedProfiles = !args.contains("--smoke") || smokeSavedProfilePath != nil
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -46,11 +47,18 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         menu.addItem(item); menu.setSubmenu(appMenu, for: item); NSApplication.shared.mainMenu = menu
         window.center(); window.makeKeyAndOrderFront(nil)
         if !args.contains("--smoke") { NSApplication.shared.activate(ignoringOtherApps: true) }
-        do {
-            if let path = option("--profile") ?? pendingProfile { try importProfile(path, persist: saveImportedProfiles) }
-            else if FileManager.default.fileExists(atPath: saved.path) { try importProfile(saved.path, persist: false) }
-            else { showSetup("Open the private connection file from your mini. Tailscale must be connected on both Macs.") }
-        } catch { showSetup(String(describing: error)) }
+        let importPath = option("--profile") ?? pendingProfile
+        let hasSavedProfile = FileManager.default.fileExists(atPath: saved.path)
+        if hasSavedProfile, importPath == nil || saveImportedProfiles {
+            do { try importProfile(saved.path, persist: false) }
+            catch { if importPath == nil { showSetup(String(describing: error)) } }
+        }
+        if let importPath {
+            do { try importProfile(importPath, persist: saveImportedProfiles) }
+            catch { showImportError(error) }
+        } else if !hasSavedProfile {
+            showSetup("Open the private connection file from your mini. Tailscale must be connected on both Macs.")
+        }
         if args.contains("--smoke") { DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [self] in smoke() } }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -59,7 +67,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         // AppKit can deliver document events before applicationDidFinishLaunching.
         guard web != nil, caption != nil else { pendingProfile = first; sender.reply(toOpenOrPrint: .success); return }
         do { try importProfile(first, persist: saveImportedProfiles); sender.reply(toOpenOrPrint: .success) }
-        catch { showSetup(String(describing: error)); sender.reply(toOpenOrPrint: .failure) }
+        catch { showImportError(error); sender.reply(toOpenOrPrint: .failure) }
     }
     @objc func chooseProfile() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
@@ -67,8 +75,14 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         panel.allowedContentTypes = [UTType(filenameExtension: "macpermissions") ?? .json, .json]
         panel.beginSheetModal(for: window) { [self] response in
             guard response == .OK, let url = panel.url else { return }
-            do { try importProfile(url.path, persist: saveImportedProfiles) } catch { showSetup(String(describing: error)) }
+            do { try importProfile(url.path, persist: saveImportedProfiles) } catch { showImportError(error) }
         }
+    }
+    private func showImportError(_ error: Error) {
+        guard let client else { showSetup(String(describing: error)); return }
+        let message = "\(client.profile.name) · Could not open the new connection file. \(error)"
+        caption.stringValue = message
+        caption.toolTip = message
     }
     func showSetup(_ text: String) {
         client?.close()
@@ -79,15 +93,40 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         web?.loadHTMLString(page, baseURL: nil)
     }
     func importProfile(_ path: String, persist: Bool) throws {
+        replacementClient?.close()
+        replacementClient = nil
         if persist { try makeImportedFilePrivate(path) }
         let data = try privateData(path)
         let profile = try ConnectionProfile(data: data)
         guard let html = Bundle.main.url(forResource: "controller", withExtension: "html") else { try connectionFail("Missing controller interface") }
         let page = try String(contentsOf: html, encoding: .utf8)
         let newClient = PinnedClient(profile: profile)
+        if persist, client != nil {
+            replacementClient = newClient
+            newClient.check { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.replacementClient === newClient else { return }
+                    self.replacementClient = nil
+                    do {
+                        _ = try result.get()
+                        try self.saveProfile(data)
+                        self.activateProfile(newClient, page: page, profileToSave: nil)
+                    } catch {
+                        newClient.close()
+                        self.showImportError(error)
+                    }
+                }
+            }
+        } else {
+            activateProfile(newClient, page: page, profileToSave: persist ? data : nil)
+        }
+    }
+    private func activateProfile(_ newClient: PinnedClient, page: String, profileToSave: Data?) {
         client?.close(); client = newClient; connected = false
-        profileToSave = persist ? data : nil
+        self.profileToSave = profileToSave
+        let profile = newClient.profile
         caption.stringValue = "\(profile.name) · \(profile.endpoint.absoluteString) · certificate \(profile.certificateSHA256.prefix(12))"
+        caption.toolTip = caption.stringValue
         web.loadHTMLString(page, baseURL: nil)
     }
     private func saveProfile(_ data: Data) throws {
@@ -171,7 +210,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
     func snapshotSmoke() {
         web.evaluateJavaScript("({connected:document.querySelector('#connection')?.textContent,error:document.querySelector('#error')?.textContent,requests:document.querySelectorAll('article').length,ready:document.readyState,native:window.nativeController===true})") { [self] value, error in
             if let error { fputs("Native UI smoke failed: \(error)\n", stderr); exit(1) }
-            if let data = value as? [String: Any], let bytes = try? encodedJSON(data) { print(String(decoding: bytes, as: UTF8.self)) }
+            if var data = value as? [String: Any] {
+                data["connectionFileStatus"] = caption.stringValue
+                if let bytes = try? encodedJSON(data) { print(String(decoding: bytes, as: UTF8.self)) }
+            }
             guard let output = option("--snapshot") else { exit(connected ? 0 : 1) }
             web.takeSnapshot(with: nil) { [self] image, error in
                 guard error == nil, let image, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) else {
