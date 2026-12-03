@@ -159,6 +159,28 @@ class PrepareConnection(unittest.TestCase):
         authenticate.assert_not_called()
         self.assertEqual(original, profile.read_bytes())
 
+    def test_refresh_rejects_inconsistent_bridge_settings(self):
+        config, profile, _ = self.export()
+        original = profile.read_bytes()
+        bridge = json.loads(config.read_bytes())
+        other_config, _, _ = prepare_connection.prepare(self.folder / "other", *self.arguments[1:],
+                                                        helper_sha="b" * 64, owner_token="a" * 64)
+        other_bridge = json.loads(other_config.read_bytes())
+        cases = (
+            (dict(hosts=["localhost"]), "bridge and profile disagree"),
+            (dict(identityPath=str(self.folder / "missing.p12")), "Cannot read the existing bridge TLS identity"),
+            (dict(identityPassword="incorrect"), "Cannot read the existing bridge TLS identity"),
+            (dict(identityPath=other_bridge["identityPath"], identityPassword=other_bridge["identityPassword"]),
+             "bridge and profile disagree"),
+        )
+        for settings, error in cases:
+            with self.subTest(error=error), mock.patch.object(prepare_connection, "authenticated_helper") as authenticate:
+                config.write_text(json.dumps(dict(bridge, **settings)))
+                with self.assertRaisesRegex(ValueError, error):
+                    prepare_connection.refresh_profile(self.output, self.arguments[1])
+                authenticate.assert_not_called()
+                self.assertEqual(original, profile.read_bytes())
+
     def test_refresh_write_failure_preserves_the_existing_profile(self):
         _, profile, _ = self.export()
         original = profile.read_bytes()

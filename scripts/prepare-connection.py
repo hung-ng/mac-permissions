@@ -2,6 +2,7 @@
 """Export a private pinned-TLS connection profile for the owner's MacBook."""
 import argparse
 import base64
+import contextlib
 import ctypes
 import hashlib
 import ipaddress
@@ -32,16 +33,44 @@ def private_write(path, data):
         file.write(data)
 
 
-def read_private_export_file(path):
+@contextlib.contextmanager
+def private_export_file(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError(f"{path.name} must be a private regular file owned by you")
+        if not 0 < info.st_size <= 65536:
+            raise ValueError(f"{path.name} must be between 1 and 65536 bytes")
+        yield file
+
+
+def read_private_export_file(path):
+    with private_export_file(path) as file:
         data = file.read(65537)
     if not data or len(data) > 65536:
         raise ValueError(f"{path.name} must be between 1 and 65536 bytes")
     return data
+
+
+def bridge_certificate(identity_path, password):
+    error = "Cannot read the existing bridge TLS identity. Export a new connection."
+    try:
+        with private_export_file(pathlib.Path(identity_path)) as identity:
+            fd = identity.fileno()
+            certificate = subprocess.run(
+                ["/usr/bin/openssl", "pkcs12", "-in", f"/dev/fd/{fd}", "-nokeys", "-clcerts", "-passin", "stdin"],
+                input=password.encode() + b"\n", pass_fds=(fd,), capture_output=True, timeout=15,
+            )
+    except OSError as cause:
+        raise ValueError(error) from cause
+    if certificate.returncode:
+        raise ValueError(error)
+    der = subprocess.run(["/usr/bin/openssl", "x509", "-outform", "DER"],
+                         input=certificate.stdout, capture_output=True, timeout=15)
+    if der.returncode:
+        raise ValueError("Cannot read the existing bridge TLS certificate. Export a new connection.")
+    return der.stdout
 
 
 def authenticated_helper(state, helper_port):
@@ -170,6 +199,12 @@ def refresh_profile(output, state):
     bind, port, helper_port = (bridge.get(field) for field in ("bind", "port", "helperPort"))
     if not isinstance(bind, str) or any(type(value) is not int or not 1024 < value <= 65535 for value in (port, helper_port)):
         raise ValueError(mismatch)
+    hosts = bridge.get("hosts")
+    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts) or bind not in hosts:
+        raise ValueError(mismatch)
+    identity_path, password = bridge.get("identityPath"), bridge.get("identityPassword")
+    if not isinstance(identity_path, str) or not isinstance(password, str) or "\n" in password or "\r" in password:
+        raise ValueError(mismatch)
     if bridge.get("version") != 1 or profile.get("version") != 1 or profile.get("profileID") != bridge.get("profileID"):
         raise ValueError(mismatch)
     try:
@@ -186,6 +221,8 @@ def refresh_profile(output, state):
                             input=der, capture_output=True, timeout=15)
     if expiry.returncode:
         raise ValueError("The existing bridge certificate is invalid or expired. Export a new connection.")
+    if bridge_certificate(identity_path, password) != der:
+        raise ValueError(mismatch)
 
     helper_sha, token = authenticated_helper(state, helper_port)
     profile.update(helperSHA256=helper_sha, ownerToken=token)
@@ -202,11 +239,11 @@ def main():
     operation.add_argument("--tailscale", action="store_true")
     operation.add_argument("--refresh-profile", action="store_true",
                            help="Refresh the owner profile in --output from the helper in --state-dir using existing bridge settings")
-    parser.add_argument("--bind", default="127.0.0.1")
-    parser.add_argument("--host", action="append", default=[])
-    parser.add_argument("--name", default="Mac mini")
-    parser.add_argument("--port", type=int, default=43189)
-    parser.add_argument("--helper-port", type=int, default=43187)
+    parser.add_argument("--bind", default="127.0.0.1", help="IPv4 address for a new export")
+    parser.add_argument("--host", action="append", default=[], help="Additional certificate host for a new export")
+    parser.add_argument("--name", default="Mac mini", help="Display name for a new export")
+    parser.add_argument("--port", type=int, default=43189, help="Bridge port for a new export")
+    parser.add_argument("--helper-port", type=int, default=43187, help="Local helper port for a new export")
     parser.add_argument("--state-dir", type=pathlib.Path, default=ROOT / "build/runtime")
     parser.add_argument("--output", type=pathlib.Path, default=ROOT / "build/private-connection")
     args = parser.parse_args()
