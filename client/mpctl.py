@@ -346,7 +346,8 @@ def run(client, options):
 
     route = None
     submitting = False
-    submission_started = threading.Event()
+    submission_started = False
+    submission_gate = threading.Lock()
     cancelling = False
     cancel_sent = False
     early_cancel_failed = False
@@ -357,11 +358,15 @@ def run(client, options):
     input_stop = threading.Event()
     input_interrupted = threading.Event()
 
+    def begin_submission_send():
+        nonlocal submission_started
+        with submission_gate:
+            if interrupted.is_set():
+                raise SubmissionInterrupted()
+            submission_started = True
+
     def submit_launch(**request_options):
-        submission_started.set()
-        if interrupted.is_set():
-            raise SubmissionInterrupted()
-        return client.submit(*launch_args, **request_options, **extra)
+        return client.submit(*launch_args, before_send=begin_submission_send, **request_options, **extra)
 
     def cancel_request():
         nonlocal cancelling, cancel_sent
@@ -437,8 +442,9 @@ def run(client, options):
         except SubmissionInterrupted:
             # The signal can interrupt the inner cleanup before it clears this flag.
             submitting = False
-            if not submission_started.is_set():
-                return 128 + cancel_signal
+            with submission_gate:
+                if not submission_started:
+                    return 128 + cancel_signal
         except APIError as error:
             if not reply_unavailable(error):
                 raise

@@ -213,6 +213,7 @@ class RunCLI(unittest.TestCase):
         previous = signal.getsignal(signal.SIGINT)
 
         def interrupt_submit(*args, **options):
+            options["before_send"]()
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
             self.fail("The interrupt did not stop waiting for the launch reply")
 
@@ -245,8 +246,46 @@ class RunCLI(unittest.TestCase):
         self.client.submit.assert_not_called()
         self.client.call.assert_not_called()
 
+    def test_interrupt_while_request_is_prepared_skips_dispatch_and_lookup(self):
+        preparing, proceed, finished, sent = (threading.Event() for _ in range(4))
+        start_thread = threading.Thread.start
+        workers = 0
+
+        def prepare(*args, **options):
+            try:
+                preparing.set()
+                self.assertTrue(proceed.wait(3))
+                before_send = options.get("before_send")
+                if before_send is not None:
+                    before_send()
+                sent.set()
+                return {"id": "test-request"}
+            finally:
+                finished.set()
+
+        def start(worker):
+            nonlocal workers
+            start_thread(worker)
+            workers += 1
+            if workers == 1:
+                try:
+                    self.assertTrue(preparing.wait(3))
+                    signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                finally:
+                    proceed.set()
+
+        self.client.submit.side_effect = prepare
+        self.client.call.side_effect = APIError("No launch receipt", 409)
+        with mock.patch("mpctl.threading.Thread.start", autospec=True, side_effect=start), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(130, run(self.client, self.options))
+        self.assertTrue(finished.wait(3))
+        self.assertFalse(sent.is_set())
+        self.client.call.assert_not_called()
+
     def test_lost_early_cancellation_reply_recovers_and_drains_running_tool(self):
         def interrupt_submit(*args, **options):
+            options["before_send"]()
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
         self.client.submit.side_effect = interrupt_submit
