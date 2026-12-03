@@ -18,6 +18,7 @@ final class Session {
     var stderrSample = Data()
     let inputLock = NSLock()
     let started = Date().timeIntervalSince1970
+    private var cancellationEscalation: DispatchGroup?
 
     init(id: String, spec: [String: Any]) throws {
         let terminal = spec["tty"] as? Bool ?? false
@@ -59,7 +60,14 @@ final class Session {
             }
             group.wait()
             inputLock.lock(); if input >= 0 { close(input); input = -1 }; inputLock.unlock()
-            lock.lock(); exitCode = Int(mp_wait(pid)); lock.unlock()
+            lock.lock()
+            if let escalation = cancellationEscalation {
+                lock.unlock()
+                escalation.wait()
+                lock.lock()
+            }
+            exitCode = Int(mp_wait(pid))
+            lock.unlock()
         }
     }
     func append(_ data: Data, stream: String) {
@@ -115,10 +123,13 @@ final class Session {
     @discardableResult
     func cancel() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard exitCode == nil, kill(-pid, SIGTERM) == 0 else { return false }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
-            lock.lock(); defer { lock.unlock() }
-            if exitCode == nil { kill(-pid, SIGKILL) }
+        guard exitCode == nil, cancellationEscalation == nil, kill(-pid, SIGTERM) == 0 else { return false }
+        let escalation = DispatchGroup()
+        escalation.enter()
+        cancellationEscalation = escalation
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [pid] in
+            kill(-pid, SIGKILL)
+            escalation.leave()
         }
         return true
     }
