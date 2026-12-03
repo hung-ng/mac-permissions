@@ -57,9 +57,42 @@ func ancestry(_ pid: Int32) -> [[String: Any]] {
 }
 func probe(_ path: String) -> [String: Any] {
     // Opening a directory without enumerating it keeps the probe away from personal data.
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     let code = fd < 0 ? errno : 0
     if fd >= 0 { close(fd) }
+    return accessResult(path, code: code)
+}
+
+func readFixture(_ path: String) -> [String: Any] {
+    let maximum = 256
+    let operation = "read-owner-fixture"
+    // A non-regular file may otherwise block before the type check.
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else { return accessResult(path, code: errno) }
+    defer { close(fd) }
+
+    var info = stat()
+    guard fstat(fd, &info) == 0 else {
+        return accessResult(path, code: errno, operation: operation, detail: "The helper could not inspect the fixture.")
+    }
+    guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), info.st_size <= maximum else {
+        return accessResult(path, code: EINVAL, operation: operation,
+                            detail: "Fixture must be a regular file owned by this user, at most 256 bytes.")
+    }
+
+    var buffer = [UInt8](repeating: 0, count: maximum)
+    var count: Int
+    repeat { count = read(fd, &buffer, buffer.count) } while count < 0 && errno == EINTR
+    guard count >= 0 else {
+        return accessResult(path, code: errno, operation: operation, detail: "The helper could not read the fixture.")
+    }
+    var result = accessResult(path, code: 0, operation: operation, detail: "The helper read this exact fixture.")
+    result["data"] = Data(buffer.prefix(count)).base64EncodedString()
+    return result
+}
+
+private func accessResult(_ path: String, code: Int32, operation: String = "open-readonly-no-content",
+                          detail: String? = nil) -> [String: Any] {
     let classification: String
     let explanation: String
     switch code {
@@ -69,6 +102,6 @@ func probe(_ path: String) -> [String: Any] {
     case ENOENT: classification = "unverified"; explanation = "The path is absent or hidden in this context. This is not evidence of a missing privacy grant."
     default: classification = "unverified"; explanation = "The open failed. The error does not establish a privacy cause."
     }
-    return ["path": path, "operation": "open-readonly-no-content", "errno": code, "error": String(cString: strerror(code)),
-            "classification": classification, "explanation": explanation, "ancestry": ancestry(getpid()), "time": Date().timeIntervalSince1970]
+    return ["path": path, "operation": operation, "errno": code, "error": String(cString: strerror(code)),
+            "classification": classification, "explanation": detail ?? explanation, "ancestry": ancestry(getpid()), "time": Date().timeIntervalSince1970]
 }

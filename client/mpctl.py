@@ -212,7 +212,7 @@ def main():
     elif options.action in ("probe", "diagnose"):
         if options.action == "diagnose":
             try:
-                fd = os.open(options.path, os.O_RDONLY | os.O_NOFOLLOW)
+                fd = os.open(options.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 os.close(fd); error = 0
             except OSError as failure:
                 error = failure.errno

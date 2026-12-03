@@ -1,5 +1,6 @@
 import base64
 import concurrent.futures
+import errno
 import json
 import os
 import pathlib
@@ -298,6 +299,47 @@ class Integration(unittest.TestCase):
         self.assertEqual("cancelled", self.owner.call("GET", route)["state"])
         events = [json.loads(line) for line in (self.state / "audit.jsonl").read_text().splitlines()]
         self.assertEqual(["requested", "cancelled"], [e["action"] for e in events if e["request"] == request["id"]])
+
+    def test_18_oversized_fixture_reports_validation_error_and_can_be_retried(self):
+        folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-size"
+        folder.mkdir()
+        marker = folder / "probe.txt"
+        marker.write_bytes(b"x" * 257)
+        request = self.launcher.call("POST", "/v1/requests", {"operation": "read-fixture", "path": str(marker)})
+
+        blocked = self.approve(request)
+        result = blocked["result"]
+        self.assertEqual("blocked", blocked["state"])
+        self.assertEqual(errno.EINVAL, result["errno"])
+        self.assertEqual(os.strerror(errno.EINVAL), result["error"])
+        self.assertEqual("unverified", result["classification"])
+        self.assertNotIn("data", result)
+
+        fixture_bytes = bytes(range(256))
+        marker.write_bytes(fixture_bytes)
+        route = "/v1/requests/" + request["id"]
+        retried = self.owner.call("POST", route + "/retry", {"fingerprint": request["fingerprint"]})
+        self.assertEqual("succeeded", retried["state"])
+        self.assertEqual(0, retried["result"]["errno"])
+        self.assertEqual(fixture_bytes, base64.b64decode(retried["result"]["data"]))
+        evidence = self.owner.call("GET", "/v1/status")["permissions"]["fullDiskAccess"]
+        self.assertEqual("unverified-global", evidence["status"])
+        self.assertEqual(retried["result"], evidence["lastOperation"])
+
+    def test_19_open_only_diagnostics_do_not_wait_for_a_pipe_writer(self):
+        pipe = pathlib.Path(self.temp.name) / "diagnostic-pipe"
+        os.mkfifo(pipe, 0o600)
+        request = self.launcher.call("POST", "/v1/requests", {"operation": "probe", "path": str(pipe)})
+        result = self.approve(request)
+        self.assertEqual("succeeded", result["state"])
+        self.assertEqual(0, result["result"]["errno"])
+        self.assertNotIn("data", result["result"])
+
+        command = [sys.executable, str(ROOT / "client/mpctl.py"), "--endpoint", self.endpoint,
+                   "--token-file", str(self.state / "launcher.token"), "diagnose", str(pipe)]
+        local = subprocess.run(command, capture_output=True, text=True, timeout=4)
+        self.assertEqual(0, local.returncode, local.stderr)
+        self.assertEqual(0, json.loads(local.stdout)["errno"])
 
 
 if __name__ == "__main__":
