@@ -35,12 +35,18 @@ def credential(path):
 
 class Client:
     def __init__(self, endpoint, token_file):
-        parsed = urllib.parse.urlparse(endpoint)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ("", "/"):
-            raise APIError("Endpoint must be an HTTP or HTTPS origin without credentials")
+        origin_error = "Endpoint must be an HTTP or HTTPS origin without credentials, a path, query, or fragment"
+        try:
+            parsed = urllib.parse.urlsplit(endpoint)
+            port = parsed.port
+        except ValueError as error:
+            raise APIError(origin_error) from error
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0
+                or parsed.username is not None or parsed.path not in ("", "/") or "?" in endpoint or "#" in endpoint):
+            raise APIError(origin_error)
         if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost"):
             raise APIError("Plain HTTP is limited to loopback. Forward through an authenticated transport or use HTTPS")
-        self.endpoint = endpoint.rstrip("/")
+        self.endpoint = parsed.geturl().rstrip("/")
         self.token = credential(token_file)
         # No environment proxy can intercept bearer credentials or local helper traffic.
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
@@ -53,12 +59,22 @@ class Client:
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
         try:
             with self.opener.open(request, timeout=10) as response:
-                return json.load(response)
+                try:
+                    value = json.load(response)
+                except ValueError as error:
+                    raise APIError("Helper returned an invalid JSON response") from error
+                if not isinstance(value, dict):
+                    raise APIError("Helper returned an invalid JSON response")
+                return value
         except urllib.error.HTTPError as error:
+            message = str(error)
             try:
-                message = json.load(error).get("error", str(error))
-            except (ValueError, OSError):
-                message = str(error)
+                with error:
+                    value = json.load(error)
+                if isinstance(value, dict) and isinstance(value.get("error"), str):
+                    message = value["error"]
+            except (ValueError, OSError, http.client.HTTPException):
+                pass
             raise APIError(message, error.code) from error
         except urllib.error.URLError as error:
             raise Unavailable(str(error.reason)) from error

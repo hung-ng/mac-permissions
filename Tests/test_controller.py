@@ -29,6 +29,14 @@ class ControllerBoundary(unittest.TestCase):
                     with self.assertRaises(urllib.error.HTTPError) as error:
                         urllib.request.urlopen(request,timeout=5)
                     self.assertEqual(code,error.exception.code)
+                for value in ([], None, "action"):
+                    with self.subTest(invalid_body=value):
+                        request = urllib.request.Request(origin + "/api/action", data=json.dumps(value).encode(),
+                                                         headers={"Authorization": "Bearer " + key})
+                        with self.assertRaises(urllib.error.HTTPError) as error:
+                            urllib.request.urlopen(request, timeout=5)
+                        self.assertEqual(409, error.exception.code)
+                        self.assertEqual({"error": "Action body must be a JSON object"}, json.load(error.exception))
             finally:
                 process.terminate(); process.wait(5); process.stdout.close()
 
