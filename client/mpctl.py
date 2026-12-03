@@ -13,6 +13,7 @@ import time
 import termios
 import tty
 import uuid
+from functools import partial
 
 from api import APIError, InvalidResponse, Unavailable, Client, RequestAbort, default_token
 
@@ -70,17 +71,21 @@ def retry_session_operation(operation, *, interrupted=None, deadline=None, repor
             return value
 
 
-def read_reply(client, path, *, timeout=None, deadline=None):
+def bounded_http_request(request, *, timeout=None, deadline=None):
     timeout = RECONNECT_WINDOW if timeout is None else timeout
     reply_deadline = time.monotonic() + timeout
     if deadline is not None:
         reply_deadline = min(reply_deadline, deadline)
     abort = RequestAbort()
     try:
-        return bounded_request(lambda **options: client.call("GET", path, abort=abort, **options),
+        return bounded_request(partial(request, abort=abort),
                                "Timed out waiting for the helper reply.", request_timeout=timeout, deadline=reply_deadline)
     finally:
         abort.abort()
+
+
+def read_reply(client, path, *, timeout=None, deadline=None):
+    return bounded_http_request(partial(client.call, "GET", path), timeout=timeout, deadline=deadline)
 
 
 def read_existing_request(client, path, *, interrupted=None, deadline=None):
@@ -217,8 +222,15 @@ def perform_request_action(client, request_id, action):
 
 def send_input(client, path, data, sequence, interrupted):
     body = dict(data=base64.b64encode(data).decode(), eof=not data)
+    post = partial(client.call, "POST", path, body)
     if sequence is None:
-        client.call("POST", path, body)
+        try:
+            if bounded_http_request(post).get("ok") is not True:
+                raise InvalidResponse("The helper did not acknowledge the input frame.")
+        except APIError as error:
+            if not reply_unavailable(error):
+                raise
+            raise Unavailable("Could not confirm delivery of the input frame.") from error
         return
 
     body["sequence"] = sequence
@@ -227,7 +239,7 @@ def send_input(client, path, data, sequence, interrupted):
     def send(**options):
         nonlocal delivery_uncertain
         try:
-            return client.call("POST", path, body, **options)
+            return bounded_http_request(post, **options)
         except APIError as error:
             delivery_uncertain = delivery_uncertain or connection_interrupted(error)
             raise

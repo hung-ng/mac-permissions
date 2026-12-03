@@ -329,6 +329,123 @@ class Integration(unittest.TestCase):
         out, err = process.communicate(data, timeout=15)
         self.assertEqual(data, out); self.assertIn(b"separate", err); self.assertEqual(9, process.returncode)
 
+    def test_cli_bounds_input_acknowledgements(self):
+        upstream_port = self.port
+        cli = (
+            "import mpctl, sys\n"
+            "mpctl.RECONNECT_WINDOW = .7\n"
+            "try:\n"
+            "    sys.exit(mpctl.main())\n"
+            "except mpctl.APIError as error:\n"
+            "    print(error, file=sys.stderr)\n"
+            "    sys.exit(69)\n"
+        )
+        tool = (
+            "import pathlib, sys, time\n"
+            "release = pathlib.Path(sys.argv[1])\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not release.exists():\n"
+            "    if time.monotonic() > deadline: sys.exit(10)\n"
+            "    time.sleep(.01)\n"
+            "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
+            "sys.exit(7)\n"
+        )
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                request = {}
+                accepted = threading.Event()
+                eof_acknowledged = threading.Event()
+                stop_reply = threading.Event()
+                connections_closed = {0: threading.Event(), 1: threading.Event(), None: threading.Event()}
+                frames = []
+
+                class SlowInput(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def relay(self):
+                        body, status, payload = forward_to_helper(self, upstream_port)
+                        if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                            request.update(json.loads(payload))
+                            accepted.set()
+                        route = "/v1/requests/" + request.get("id", "")
+                        if legacy and self.command == "GET" and self.path == route and status == 200:
+                            state = json.loads(payload)
+                            state.pop("sequencedInput", None)
+                            payload = json.dumps(state).encode()
+                        if legacy and self.path == route + "/cancel":
+                            connections_closed[None].wait(3)
+                        slow = False
+                        if self.command == "POST" and self.path == route + "/input" and status == 200:
+                            frame = json.loads(body)
+                            sequence = frame.get("sequence")
+                            slow = frame not in frames
+                            frames.append(frame)
+                            if slow:
+                                payload = b" " * 256 + payload
+                            elif frame["eof"]:
+                                eof_acknowledged.set()
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        if slow:
+                            try:
+                                for byte in payload:
+                                    self.wfile.write(bytes([byte]))
+                                    if stop_reply.wait(.03):
+                                        return
+                            except (BrokenPipeError, ConnectionResetError):
+                                connections_closed[sequence].set()
+                        else:
+                            self.wfile.write(payload)
+
+                    do_GET = do_POST = relay
+
+                release = pathlib.Path(self.temp.name) / f"finish-after-input-reply-{legacy}"
+                data = b"typed\x00\xff\n"
+                with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowInput) as relay:
+                    thread = threading.Thread(target=relay.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        command = [sys.executable, "-c", cli, "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                                   "--token-file", self.state / "launcher.token", "run", "--no-tty", "--",
+                                   "/usr/bin/python3", "-c", tool, release]
+                        env = dict(os.environ, PYTHONPATH=str(ROOT / "client"))
+                        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE) as process:
+                            try:
+                                self.assertTrue(accepted.wait(4), "The helper did not receive the launch")
+                                self.approve(request)
+                                process.stdin.write(data)
+                                process.stdin.close()
+                                process.stdin = None
+                                self.assertTrue(connections_closed[None if legacy else 0].wait(4),
+                                                "The CLI kept the stalled data reply open")
+                                if not legacy:
+                                    self.assertTrue(eof_acknowledged.wait(4), "The CLI did not retry EOF")
+                                    self.assertTrue(connections_closed[1].wait(4), "The CLI kept the stalled EOF reply open")
+                                    release.touch()
+                                out, err = process.communicate(timeout=4)
+                            finally:
+                                stop_reply.set()
+                                release.touch()
+                                if process.poll() is None:
+                                    process.kill()
+                                    process.wait(5)
+                    finally:
+                        relay.shutdown()
+                        thread.join(timeout=3)
+                data_frame = {"data": base64.b64encode(data).decode(), "eof": False}
+                if legacy:
+                    self.assertEqual(69, process.returncode, err)
+                    self.assertIn(b"Could not confirm delivery of input", err)
+                    self.assertEqual([data_frame], frames)
+                else:
+                    self.assertEqual(7, process.returncode, err)
+                    self.assertEqual(data, out)
+                    self.assertEqual([dict(data_frame, sequence=0)] * 2 + [{"data": "", "eof": True, "sequence": 1}] * 2,
+                                     frames)
+
     def test_cli_resumes_the_same_request_after_lost_replies(self):
         upstream_port = self.port
         traffic = []
