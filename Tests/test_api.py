@@ -72,6 +72,14 @@ class ClientResponse(unittest.TestCase):
                     with self.assertRaisesRegex(APIError, "invalid JSON response"):
                         self.client.call("GET", "/v1/status")
 
+    def test_submit_checks_the_dispatch_guard_before_opening_http(self):
+        before_send = mock.Mock(side_effect=RuntimeError("Dispatch interrupted"))
+        with mock.patch.object(self.client.opener, "open") as open_request:
+            with self.assertRaisesRegex(RuntimeError, "Dispatch interrupted"):
+                self.client.submit("/usr/bin/true", [], "/", {}, before_send=before_send)
+        before_send.assert_called_once_with()
+        open_request.assert_not_called()
+
     def test_keeps_http_status_for_non_object_error_body(self):
         error = urllib.error.HTTPError(self.client.endpoint + "/v1/status", 409, "Rejected", {}, io.BytesIO(b"[]"))
         with mock.patch.object(self.client.opener, "open", side_effect=error):

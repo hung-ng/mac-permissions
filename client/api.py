@@ -76,12 +76,14 @@ class Client:
         # No environment proxy can intercept bearer credentials or local helper traffic.
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
-    def call(self, method, path, body=None, *, timeout=10):
+    def call(self, method, path, body=None, *, timeout=10, before_send=None):
         if not path.startswith("/v1/"):
             raise APIError("Only version 1 API paths are supported")
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         request = urllib.request.Request(self.endpoint + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+        if before_send is not None:
+            before_send()
         try:
             with self.opener.open(request, timeout=timeout) as response:
                 try:
@@ -150,9 +152,9 @@ class Client:
             if not requests or cursor != requests[-1]["id"]:
                 raise InvalidResponse("Helper returned an invalid next request history cursor")
 
-    def submit(self, executable, args, cwd, env, tty=False, *, timeout=10, **extra):
+    def submit(self, executable, args, cwd, env, tty=False, *, timeout=10, before_send=None, **extra):
         return self.call("POST", "/v1/requests", dict(operation="launch", executable=executable,
-            args=args, cwd=cwd, env=env, tty=tty, **extra), timeout=timeout)
+            args=args, cwd=cwd, env=env, tty=tty, **extra), timeout=timeout, before_send=before_send)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
