@@ -15,6 +15,8 @@ import urllib.error
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+BUILD_DIR = pathlib.Path(os.environ.get("MAC_PERMISSIONS_BUILD_DIR", ROOT / "build"))
+HELPER = BUILD_DIR / "Mac Permissions Helper.app/Contents/MacOS/MacPermissionsHelper"
 sys.path.insert(0, str(ROOT / "client"))
 from api import APIError, Client
 
@@ -38,7 +40,7 @@ class Integration(unittest.TestCase):
             sock.bind(("127.0.0.1", 0)); cls.port = sock.getsockname()[1]
         cls.endpoint = "http://127.0.0.1:" + str(cls.port)
         cls.log = open(pathlib.Path(cls.temp.name) / "helper.log", "wb")
-        cls.helper = subprocess.Popen([str(ROOT / "build/Mac Permissions Helper.app/Contents/MacOS/MacPermissionsHelper"),
+        cls.helper = subprocess.Popen([str(HELPER),
             "--headless", "--port", str(cls.port), "--state-dir", str(cls.state)], stdout=cls.log, stderr=cls.log)
         eventually(lambda: (cls.state / "owner.token").exists())
         cls.owner = Client(cls.endpoint, str(cls.state / "owner.token"))
@@ -203,7 +205,7 @@ class Integration(unittest.TestCase):
             self.assertEqual("operation-succeeded", result["classification"])
         else:
             self.assertEqual("unverified", result["classification"])
-        evidence = ROOT / "build/evidence/integration-protected-directory.json"
+        evidence = BUILD_DIR / "evidence/integration-protected-directory.json"
         evidence.parent.mkdir(parents=True,exist_ok=True); evidence.write_text(json.dumps(result,indent=2))
 
     def test_12_argv0_is_preserved(self):
@@ -259,7 +261,7 @@ class Integration(unittest.TestCase):
             first=eventually(pending);self.assertEqual('blocked',self.approve(first)['state'])
             self.helper.terminate();self.helper.wait(6);time.sleep(.3)
             self.assertIsNone(process.poll())
-            type(self).helper=subprocess.Popen([str(ROOT/'build/Mac Permissions Helper.app/Contents/MacOS/MacPermissionsHelper'),'--headless','--port',str(self.port),'--state-dir',str(self.state)],stdout=self.log,stderr=self.log)
+            type(self).helper=subprocess.Popen([str(HELPER),'--headless','--port',str(self.port),'--state-dir',str(self.state)],stdout=self.log,stderr=self.log)
             def restarted():
                 try:return self.owner.call('GET','/v1/status')
                 except APIError:return None
