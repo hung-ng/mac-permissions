@@ -151,7 +151,17 @@ final class Core {
         let action = parts.count == 4 ? parts[3] : ""
         if method == "GET", action == "events", let session = sessions[id] { return try session.poll(after: Int(query["after"] ?? "0") ?? -1) }
         if method == "POST", action == "cancel" {
-            sessions[id]?.cancel(); requests[id]?["state"] = "cancelled"; audit("cancelled", id: id, fingerprint: stored["fingerprint"] as! String); return ["ok": true]
+            let cancelled: Bool
+            switch view(stored, owner: owner)["state"] as? String {
+            case "pending", "blocked": cancelled = true
+            case "running": cancelled = sessions[id]?.cancel() == true
+            default: cancelled = false
+            }
+            if cancelled {
+                requests[id]?["state"] = "cancelled"
+                audit("cancelled", id: id, fingerprint: stored["fingerprint"] as! String)
+            }
+            return ["ok": true]
         }
         if method == "POST", action == "resize", let session = sessions[id] {
             try session.resize(rows: body["rows"] as? Int ?? 0, cols: body["cols"] as? Int ?? 0); return ["ok": true]

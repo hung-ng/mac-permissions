@@ -108,12 +108,16 @@ final class Session {
             else { close(input); input = -1 }
         }
     }
-    func cancel() {
-        lock.lock(); let active = exitCode == nil; lock.unlock()
-        guard active else { return }
-        kill(-pid, SIGTERM); DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
-        lock.lock(); let running = exitCode == nil; lock.unlock(); if running { kill(-pid, SIGKILL) }
-    }}
+    @discardableResult
+    func cancel() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard exitCode == nil, kill(-pid, SIGTERM) == 0 else { return false }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
+            lock.lock(); defer { lock.unlock() }
+            if exitCode == nil { kill(-pid, SIGKILL) }
+        }
+        return true
+    }
     func resize(rows: Int, cols: Int) throws {
         guard tty, rows > 0, cols > 0, rows <= 1000, cols <= 1000 else { try fail("Invalid terminal size") }
         inputLock.lock(); defer { inputLock.unlock() }
