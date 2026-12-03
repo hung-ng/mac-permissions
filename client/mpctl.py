@@ -70,8 +70,17 @@ def retry_session_operation(operation, *, interrupted=None, deadline=None, repor
             return value
 
 
+def read_reply(client, path, *, timeout=None, deadline=None):
+    timeout = RECONNECT_WINDOW if timeout is None else timeout
+    reply_deadline = time.monotonic() + timeout
+    if deadline is not None:
+        reply_deadline = min(reply_deadline, deadline)
+    return bounded_request(lambda **options: client.call("GET", path, **options),
+                           "Timed out waiting for the helper reply.", request_timeout=timeout, deadline=reply_deadline)
+
+
 def read_existing_request(client, path, *, interrupted=None, deadline=None):
-    return retry_session_operation(lambda **options: client.call("GET", path, **options),
+    return retry_session_operation(lambda **options: read_reply(client, path, deadline=deadline, **options),
                                    interrupted=interrupted, deadline=deadline)
 
 
@@ -80,8 +89,9 @@ def has_request_id(request):
     return isinstance(request_id, str) and bool(request_id)
 
 
-def bounded_request(request, timeout_message, *, request_timeout, retry_reads=False, report_reconnect=True):
-    deadline = time.monotonic() + RECONNECT_WINDOW
+def bounded_request(request, timeout_message, *, request_timeout, deadline=None, retry_reads=False, report_reconnect=True):
+    if deadline is None:
+        deadline = time.monotonic() + RECONNECT_WINDOW
     stopped = threading.Event()
     outcome = queue.SimpleQueue()
 
@@ -257,7 +267,7 @@ def read_fixture(client, path):
             # Check availability before sending a new read request.
             route = "/v1/status" if request is None else "/v1/requests/" + request["id"]
             try:
-                value = client.call("GET", route)
+                value = read_reply(client, route)
             except APIError as error:
                 if connection_interrupted(error):
                     if last_state != "disconnected":
