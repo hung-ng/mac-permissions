@@ -20,6 +20,10 @@ class Unavailable(APIError):
     pass
 
 
+class InvalidResponse(APIError):
+    pass
+
+
 def has_invalid_url_text(value, delimiters):
     return any(char in delimiters or char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
 
@@ -83,9 +87,9 @@ class Client:
                 try:
                     value = json.load(response)
                 except ValueError as error:
-                    raise APIError("Helper returned an invalid JSON response") from error
+                    raise InvalidResponse("Helper returned an invalid JSON response") from error
                 if not isinstance(value, dict):
-                    raise APIError("Helper returned an invalid JSON response")
+                    raise InvalidResponse("Helper returned an invalid JSON response")
                 return value
         except urllib.error.HTTPError as error:
             message = str(error)

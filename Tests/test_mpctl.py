@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
-from api import Client
+from api import Client, InvalidResponse
 from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, run, send_input
 
 
@@ -18,6 +18,8 @@ class RunCLI(unittest.TestCase):
         self.client = mock.Mock()
         self.client.submit.return_value = {"id": "test-request"}
         self.route = "/v1/requests/test-request"
+        self.submission_id = "6ec81331-a0e8-437a-a886-d2f1e3a01eef"
+        self.submission_lookup = "/v1/requests?submissionID=" + self.submission_id
         self.options = Namespace(command=["/usr/bin/true"], cwd="/", tty=False,
                                  no_tty=True, failure_json=None)
 
@@ -66,6 +68,34 @@ class RunCLI(unittest.TestCase):
         worker.assert_called_once_with(target=mock.ANY, daemon=True)
         worker.return_value.start.assert_called_once_with()
         worker.return_value.join.assert_called_once_with(timeout=1)
+
+    def test_unreadable_launch_reply_recovers_the_same_accepted_request(self):
+        self.client.submit.side_effect = InvalidResponse("Helper returned an invalid JSON response")
+        self.client.call.side_effect = [
+            {"id": "test-request", "submissionID": self.submission_id},
+            {"state": "failed", "pid": 1234},
+            {"events": [], "next": 0, "complete": True, "exitCode": 9},
+        ]
+        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(9, run(self.client, self.options))
+        self.client.submit.assert_called_once()
+        self.assertEqual(self.submission_id, self.client.submit.call_args.kwargs["submissionID"])
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("GET", self.route),
+            mock.call("GET", self.route + "/events?after=0"),
+        ])
+
+    def test_lost_launch_reply_against_a_legacy_helper_never_reposts(self):
+        self.client.submit.side_effect = Unavailable("Connection reset")
+        self.client.call.side_effect = APIError("Unknown route or request", 409)
+        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(Unavailable, "Could not confirm launch submission"):
+                run(self.client, self.options)
+        self.client.submit.assert_called_once()
+        self.client.call.assert_called_once_with("GET", self.submission_lookup, timeout=2)
 
     def test_missing_request_after_disconnect_ends_recovery_without_replay(self):
         self.client.call.side_effect = [Unavailable("Connection reset"),

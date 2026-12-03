@@ -23,6 +23,8 @@ request = client.submit(
 
 This calls `POST /v1/requests`. The helper resolves the executable and cwd, hashes the executable, captures signing information, and freezes the normalized specification. The response has an `id`, `fingerprint`, `spec`, and `state`. Arguments are a JSON array, never a shell command string. The supplied environment replaces the child's environment. The CLI sends the session service's full environment.
 
+A launcher can supply a fresh UUID in `submissionID` when submitting a request. After an interrupted response, `GET /v1/requests?submissionID=<uuid>` can recover the accepted request while it remains in history. The helper assigns its own request ID and rejects a repeated submission ID while that request is retained. The lookup uses the same role restrictions as reading by request ID. `mpctl run` uses the lookup after a lost launch reply and proceeds if it finds the matching request.
+
 The owner sees the command, environment, identity, claimed launcher context, and observed launcher ancestry. Future interactive input is part of the approved session's scope. Approving an interpreter also permits that interpreter to execute the supplied code or script. Imported modules, scripts, plugins, and other dependencies are not separately hashed.
 
 `GET /v1/requests` lists requests for the owner. `GET /v1/requests/{id}` returns one request. The owner calls `POST /v1/requests/{id}/approve` with `{"fingerprint":"the displayed fingerprint"}`. Approvals expire after ten minutes, start once, and cannot be replayed for another operation. The helper rechecks the requested executable path and hash immediately before launch. A changed target gets `tool-changed` and needs a fresh submission.
