@@ -1,13 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p build/releases
-codesign --verify --strict 'build/Mac Permissions.app'
-staging=$(mktemp -d "${TMPDIR:-/tmp}/mac-permissions-release.XXXXXX")
+build_dir=${MAC_PERMISSIONS_BUILD_DIR:-build}
+release_dir="$build_dir/releases"
+app="$build_dir/Mac Permissions.app"
+archive=Mac-Permissions-MacBook.zip
+mkdir -p "$release_dir"
+codesign --verify --strict "$app"
+staging=$(mktemp -d "$release_dir/.package.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
-ditto 'build/Mac Permissions.app' "$staging/Mac Permissions.app"
-cp scripts/macbook-self-test.sh "$staging/macbook-self-test.sh"
-chmod 755 "$staging/macbook-self-test.sh"
-ditto -c -k --sequesterRsrc "$staging" 'build/releases/Mac-Permissions-MacBook.zip'
-/usr/bin/shasum -a 256 'build/releases/Mac-Permissions-MacBook.zip' > build/releases/SHA256SUMS.txt
-echo 'Packaged build/releases/Mac-Permissions-MacBook.zip. No connection file or private key is included.'
+mkdir "$staging/payload"
+ditto "$app" "$staging/payload/Mac Permissions.app"
+cp scripts/macbook-self-test.sh "$staging/payload/macbook-self-test.sh"
+chmod 755 "$staging/payload/macbook-self-test.sh"
+ditto -c -k --sequesterRsrc "$staging/payload" "$staging/$archive"
+(cd "$staging" && /usr/bin/shasum -a 256 "$archive") > "$staging/SHA256SUMS.txt"
+mv -f "$staging/$archive" "$release_dir/$archive"
+mv -f "$staging/SHA256SUMS.txt" "$release_dir/SHA256SUMS.txt"
+echo "Packaged $release_dir/$archive"

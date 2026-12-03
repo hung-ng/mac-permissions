@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD_DIR = pathlib.Path(os.environ.get("MAC_PERMISSIONS_BUILD_DIR", ROOT / "build"))
@@ -223,3 +224,46 @@ class NativeConnection(unittest.TestCase):
             return result if result.returncode==0 else None
         result=wait_for(connected)
         self.assertEqual(0,json.loads(result.stdout)["requestCount"])
+
+    def test_16_packaged_controller_keeps_its_signature_and_finds_its_profile(self):
+        package_build = self.folder / "package build"
+        package_build.mkdir()
+        app = pathlib.Path(self.controller).parents[2]
+        subprocess.run(["ditto", app, package_build / app.name], check=True, timeout=10)
+        releases = package_build / "releases"
+        releases.mkdir()
+        archive = releases / "Mac-Permissions-MacBook.zip"
+        with zipfile.ZipFile(archive, "w") as stale:
+            stale.writestr("stale-file", "this is from a previous package")
+        subprocess.run(["bash", ROOT / "scripts/package-controller.sh"], cwd=ROOT,
+                       env=dict(os.environ, MAC_PERMISSIONS_BUILD_DIR=str(package_build)), check=True, timeout=20)
+        with zipfile.ZipFile(archive) as package:
+            roots = {name.split("/", 1)[0] for name in package.namelist()}
+            self.assertEqual({app.name, "macbook-self-test.sh"}, roots - {"__MACOSX"})
+        subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=releases, check=True, timeout=10)
+
+        unpacked = self.folder / "unpacked controller"
+        subprocess.run(["ditto", "-x", "-k", archive, unpacked], check=True, timeout=10)
+        subprocess.run(["codesign", "--verify", "--strict", unpacked / app.name], check=True, timeout=10)
+        controller = unpacked / app.name / "Contents/MacOS/Controller"
+        architectures = subprocess.check_output(["lipo", "-archs", controller], text=True, timeout=10)
+        self.assertEqual({"arm64", "x86_64"}, set(architectures.split()))
+        result = subprocess.run([controller, "--check", "--profile", self.profile],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["connected"])
+
+        profile = unpacked / "Mini Connection.macpermissions"
+        profile.write_text("{}")
+        profile.chmod(0o644)
+        env = os.environ.copy()
+        env.pop("MAC_PERMISSIONS_APP", None)
+        result = subprocess.run([unpacked / "macbook-self-test.sh"], cwd=self.folder, env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("mode 0600", result.stderr)
+
+        result = subprocess.run(["make", "macbook-self-test"], cwd=ROOT, capture_output=True, text=True, timeout=10,
+                                env=dict(env, MAC_PERMISSIONS_BUILD_DIR=str(package_build), PROFILE=str(profile)))
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("mode 0600", result.stderr)

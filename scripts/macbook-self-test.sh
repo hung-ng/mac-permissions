@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Run this on the MacBook after transferring the signed app and private profile.
-APP=${MAC_PERMISSIONS_APP:-"$PWD/Mac Permissions.app"}
-PROFILE=${1:-"$PWD/Mini Connection.macpermissions"}
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+APP=${MAC_PERMISSIONS_APP:-"$SCRIPT_DIR/Mac Permissions.app"}
+PROFILE=${1:-"$SCRIPT_DIR/Mini Connection.macpermissions"}
 CONTROLLER="$APP/Contents/MacOS/Controller"
 
 if [[ ! -x "$CONTROLLER" ]]; then
