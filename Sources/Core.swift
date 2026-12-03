@@ -3,6 +3,8 @@ import Darwin
 import Security
 
 final class Core {
+    private static let requestLimit = 500
+    private static let historyGrace: TimeInterval = 600
     let queue = DispatchQueue(label: "dev.macpermissions.core")
     let ownerToken: String
     let launcherToken: String
@@ -10,11 +12,13 @@ final class Core {
     let port: Int
     var requests: [String: [String: Any]] = [:]
     var sessions: [String: Session] = [:]
+    private var finishedHistory: [String: TimeInterval] = [:]
+    private let clock: () -> TimeInterval
     var permissionEvidence: [String: Any] = ["fullDiskAccess": "unverified", "appManagement": "unverified"]
     let helperIdentity: [String: Any]
 
-    init(state: URL, port: Int) throws {
-        self.state = state; self.port = port
+    init(state: URL, port: Int, clock: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }) throws {
+        self.state = state; self.port = port; self.clock = clock
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var st = stat()
         guard lstat(state.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else { try fail("State directory must be owned by this user, mode 0700, and not a symlink") }
@@ -54,7 +58,7 @@ final class Core {
     }
     func audit(_ action: String, id: String, fingerprint: String) {
         // Keep arguments, environment values, input, output, and credentials out of the audit file.
-        let event: [String: Any] = ["time": Date().timeIntervalSince1970, "action": action, "request": id, "fingerprint": fingerprint]
+        let event: [String: Any] = ["time": clock(), "action": action, "request": id, "fingerprint": fingerprint]
         let path = state.appendingPathComponent("audit.jsonl").path
         let fd = open(path, O_CREAT | O_APPEND | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         if fd >= 0 { if let data = try? jsonData(event) { _ = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }; _ = write(fd, "\n", 1) }; close(fd) }
@@ -101,7 +105,7 @@ final class Core {
     }
     func view(_ request: [String: Any], owner: Bool) -> [String: Any] {
         var result = request
-        if result["state"] as? String == "pending", (result["expires"] as? Double ?? 0) < Date().timeIntervalSince1970 { result["state"] = "expired" }
+        if result["state"] as? String == "pending", (result["expires"] as? Double ?? 0) <= clock() { result["state"] = "expired" }
         if let id = request["id"] as? String, let session = sessions[id] {
             session.lock.lock()
             if let code = session.exitCode {
@@ -115,6 +119,29 @@ final class Core {
         }
         if !owner, var spec = result["spec"] as? [String: Any] { spec.removeValue(forKey: "env"); result["spec"] = spec }
         return result
+    }
+    private func setState(_ state: String, for id: String) {
+        requests[id]?["state"] = state
+        if sessions[id] == nil, ["succeeded", "denied", "cancelled", "tool-changed"].contains(state) {
+            finishedHistory[id] = clock()
+        }
+    }
+    private func reserveRequestSlot() throws {
+        guard requests.count >= Self.requestLimit else { return }
+        let cutoff = clock() - Self.historyGrace
+        var oldest: (time: TimeInterval, id: String)?
+        for (id, request) in requests {
+            let expiration = request["state"] as? String == "pending" ? request["expires"] as? TimeInterval : nil
+            guard let finished = finishedHistory[id] ?? expiration, finished <= cutoff else { continue }
+            if let oldest, oldest <= (finished, id) { continue }
+            oldest = (finished, id)
+        }
+        guard let oldest else {
+            try fail("Request limit reached. Finish active requests, collect session output, or wait for finished history to age out.")
+        }
+        requests.removeValue(forKey: oldest.id)
+        sessions.removeValue(forKey: oldest.id)
+        finishedHistory.removeValue(forKey: oldest.id)
     }
     func ownerRequests(_ query: [String: String]) throws -> [String: Any] {
         let ordered = requests.values.sorted {
@@ -159,21 +186,24 @@ final class Core {
                "consent": "Initial macOS grants require the owner in the remote Mac's GUI. Product approvals only authorize use of existing access."]
         }
         if method == "POST", path == "/v1/reports" {
-            guard requests.count < 500, let pid = body["pid"] as? Int32, pid > 0, let targetPath = body["path"] as? String,
+            guard let pid = body["pid"] as? Int32, pid > 0, let targetPath = body["path"] as? String,
                   targetPath.hasPrefix("/"), let error = body["errno"] as? Int, error > 0 else { try fail("Report requires pid, absolute path, and failing errno") }
-            let id = UUID().uuidString.lowercased(), now = Date().timeIntervalSince1970
+            let id = UUID().uuidString.lowercased(), now = clock()
             let spec: [String: Any] = ["operation": "reported-failure", "path": targetPath, "reportedErrno": error,
                  "reportedOperation": body["operation"] as? String ?? "unknown", "observedAncestry": ancestry(pid),
                  "classification": "reported-failure-cause-uncertain", "explanation": "The session service reported this error. Process ancestry is observed now; the failing operation and privacy cause have not been independently verified."]
             let fingerprint = digest(try jsonData(spec))
             let report: [String: Any] = ["id": id, "state": "reported", "spec": spec, "created": now, "fingerprint": fingerprint]
-            requests[id] = report; audit("reported", id: id, fingerprint: fingerprint); return report
+            try reserveRequestSlot()
+            requests[id] = report
+            finishedHistory[id] = now
+            audit("reported", id: id, fingerprint: fingerprint); return report
         }
         if method == "POST", path == "/v1/requests" {
-            guard requests.count < 500 else { try fail("Request limit reached. Restart the helper after active sessions finish.") }
-            let spec = try normalize(body), id = UUID().uuidString.lowercased(), now = Date().timeIntervalSince1970
+            let spec = try normalize(body), id = UUID().uuidString.lowercased(), now = clock()
             let fingerprint = digest(try jsonData(spec))
             let request: [String: Any] = ["id": id, "spec": spec, "fingerprint": fingerprint, "state": "pending", "created": now, "expires": now + 600]
+            try reserveRequestSlot()
             requests[id] = request; audit("requested", id: id, fingerprint: fingerprint); return view(request, owner: owner)
         }
         if method == "GET", path == "/v1/requests", owner {
@@ -184,7 +214,14 @@ final class Core {
         let id = parts[2]
         if method == "GET", parts.count == 3 { return view(stored, owner: owner) }
         let action = parts.count == 4 ? parts[3] : ""
-        if method == "GET", action == "events", let session = sessions[id] { return try session.poll(after: Int(query["after"] ?? "0") ?? -1) }
+        if method == "GET", action == "events", let session = sessions[id] {
+            let after = Int(query["after"] ?? "0") ?? -1
+            let result = try session.poll(after: after)
+            if result["complete"] as? Bool == true, result["next"] as? Int == after, finishedHistory[id] == nil {
+                finishedHistory[id] = clock()
+            }
+            return result
+        }
         if method == "POST", action == "cancel" {
             let cancelled: Bool
             switch view(stored, owner: owner)["state"] as? String {
@@ -193,7 +230,7 @@ final class Core {
             default: cancelled = false
             }
             if cancelled {
-                requests[id]?["state"] = "cancelled"
+                setState("cancelled", for: id)
                 audit("cancelled", id: id, fingerprint: stored["fingerprint"] as! String)
             }
             return ["ok": true]
@@ -205,21 +242,21 @@ final class Core {
         guard body["fingerprint"] as? String == stored["fingerprint"] as? String else { try fail("Approval fingerprint does not match this operation") }
         if action == "deny" {
             guard ["pending", "blocked"].contains(stored["state"] as? String ?? "") else { try fail("Only pending or blocked requests can be denied. Cancel a running tool to stop it.") }
-            requests[id]?["state"] = "denied"; audit("denied", id: id, fingerprint: stored["fingerprint"] as! String); return ["ok": true]
+            setState("denied", for: id); audit("denied", id: id, fingerprint: stored["fingerprint"] as! String); return ["ok": true]
         }
         if action == "retry" {
             guard stored["state"] as? String == "blocked", stored["spec"] as? [String: Any] != nil else { try fail("Only a blocked protected operation can be retried. Launch retries need a new approval.") }
         } else {
-            guard stored["state"] as? String == "pending", stored["expires"] as! Double > Date().timeIntervalSince1970 else { try fail("Approval expired or already used") }
+            guard stored["state"] as? String == "pending", stored["expires"] as! Double > clock() else { try fail("Approval expired or already used") }
         }
         let spec = stored["spec"] as! [String: Any], operation = spec["operation"] as! String
         if operation == "launch" {
             let tool = spec["tool"] as! [String: Any]
             guard let current = try? identity(spec["requestedExecutable"] as! String) else {
-                requests[id]?["state"] = "tool-changed"; try fail("Executable changed or disappeared after request. Submit again after repair.")
+                setState("tool-changed", for: id); try fail("Executable changed or disappeared after request. Submit again after repair.")
             }
             guard current["path"] as? String == tool["path"] as? String, current["sha256"] as? String == tool["sha256"] as? String else {
-                requests[id]?["state"] = "tool-changed"; try fail("Executable changed after request. Submit again and approve the updated binary.")
+                setState("tool-changed", for: id); try fail("Executable changed after request. Submit again and approve the updated binary.")
             }
             let session = try Session(id: id, spec: spec); sessions[id] = session; requests[id]?["state"] = "running"
             requests[id]?["pid"] = session.pid; requests[id]?["actualAncestry"] = session.observedAncestry
@@ -249,13 +286,13 @@ final class Core {
                    "classification": code == 0 ? "operation-succeeded-permission-unverified" : "confirmed-failure-cause-uncertain",
                    "explanation": code == 0 ? "The helper changed the disposable app's resource file. This verifies this update operation, not a global App Management grant. The fixture's signature is now invalid and the fixture can be removed." : "The disposable app update failed. Check the errno and repair App Management on the remote desktop if that is the cause, then retry.",
                    "ancestry": ancestry(getpid()), "time": Date().timeIntervalSince1970]
-                requests[id]?["state"] = code == 0 ? "succeeded" : "blocked"; requests[id]?["result"] = result
+                setState(code == 0 ? "succeeded" : "blocked", for: id); requests[id]?["result"] = result
                 permissionEvidence["appManagement"] = ["status": "grant-unverified", "lastOperation": result]
                 audit(action, id: id, fingerprint: stored["fingerprint"] as! String); return view(requests[id]!, owner: owner)
             }
             let result = operation == "read-fixture" ? readFixture(path) : probe(path)
             let success = result["errno"] as? Int32 == 0
-            requests[id]?["state"] = success ? "succeeded" : "blocked"; requests[id]?["result"] = result
+            setState(success ? "succeeded" : "blocked", for: id); requests[id]?["result"] = result
             permissionEvidence["fullDiskAccess"] = ["status": "unverified-global", "lastOperation": result]
         }
         audit(action, id: id, fingerprint: stored["fingerprint"] as! String)

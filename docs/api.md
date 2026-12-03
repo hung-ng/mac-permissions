@@ -27,7 +27,7 @@ The owner sees the command, environment, identity, claimed launcher context, and
 
 `GET /v1/requests` lists requests for the owner. `GET /v1/requests/{id}` returns one request. The owner calls `POST /v1/requests/{id}/approve` with `{"fingerprint":"the displayed fingerprint"}`. Approvals expire after ten minutes, start once, and cannot be replayed for another operation. The helper rechecks the requested executable path and hash immediately before launch. A changed target gets `tool-changed` and needs a fresh submission.
 
-Use `GET /v1/requests?limit=20` to read history in pages. The helper accepts limits from 1 to 50 and targets roughly 1 MiB per page. An individual request can exceed that target. The response includes the total `requestCount` and includes `nextBefore` when more requests are available. Pass that value as `before` on the next GET. The response echoes the applied `before` cursor. A cursor from an earlier helper instance returns the newest page.
+Use `GET /v1/requests?limit=20` to read history in pages. The helper accepts limits from 1 to 50 and targets roughly 1 MiB per page. An individual request can exceed that target. The response includes the total `requestCount` and includes `nextBefore` when more requests are available. Pass that value as `before` on the next GET. The response echoes the applied `before` cursor. A cursor for a request that has aged out or belonged to an earlier helper instance returns the newest page.
 
 The current release is not designed to defend against a hostile process changing files or reading credentials as the same remote user. Install binaries in an owner-controlled location and approve trusted tools. Different users cannot read the private state and token files under normal Unix permissions.
 
@@ -36,7 +36,7 @@ The current release is not designed to defend against a hostile process changing
 The request ID is also the session ID.
 
 - `POST /v1/requests/{id}/input` accepts `{"data":"base64 bytes","eof":false}`. Frames are at most 64 KiB. Pipe EOF closes stdin. PTY EOF sends EOT.
-- `GET /v1/requests/{id}/events?after=0` returns sequenced base64 stdout/stderr chunks and the next cursor. Start at 0 and pass the returned `next` value on the following poll. That acknowledges earlier chunks. There is one output consumer per session.
+- `GET /v1/requests/{id}/events?after=0` returns sequenced base64 stdout/stderr chunks and the next cursor. Start at 0 and pass the returned `next` value on the following poll. That acknowledges earlier chunks. Poll with the final cursor after consuming the last batch, including when that batch reports completion. `mpctl run` does this automatically. There is one output consumer per session.
 - `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY.
 - `POST /v1/requests/{id}/cancel` cancels pending or blocked requests and sends SIGTERM to running tools' process groups, followed by SIGKILL after two seconds if needed. A repeated or late cancellation returns `{"ok":true}` and preserves the recorded outcome.
 
@@ -44,7 +44,7 @@ Completion includes the child's `exitCode`. A signal exit uses 128 plus the sign
 
 After the launched tool exits, the helper sends SIGTERM to its process group. If members keep an inherited output pipe open for two seconds, the helper sends SIGKILL.
 
-The output buffer holds at most 16 MiB of unacknowledged output. Overflow cancels the session and reports incomplete output. The helper retains at most 500 requests until restart. Descendants that deliberately detach from the process group are outside cancellation guarantees. Detaching a process is also outside the tested permission path.
+The output buffer holds at most 16 MiB of unacknowledged output. Overflow cancels the session and reports incomplete output. The helper retains at most 500 requests. When a new request or report needs room, the helper reclaims the oldest history that finished at least ten minutes earlier. Expired approvals age from their expiration time. A launched session starts aging after it finishes and the client acknowledges all its output. Pending approvals, blocked repairs, running tools, and unacknowledged output stay available. If nothing can be reclaimed, the helper declines the new request. Descendants that deliberately detach from the process group are outside cancellation guarantees. Detaching a process is also outside the tested permission path.
 
 ## Report a real permission block
 

@@ -19,7 +19,9 @@ class RunCLI(unittest.TestCase):
                                  no_tty=True, failure_json=None)
 
     def test_drains_output_when_launch_has_already_stopped(self):
-        for state, code, tty in [("succeeded", 0, False), ("failed", 9, False), ("cancelled", 143, True)]:
+        cases = [("succeeded", 0, False, {}), ("failed", 9, False, APIError("Connection closed")),
+                 ("cancelled", 143, True, {})]
+        for state, code, tty, acknowledgement in cases:
             with self.subTest(state=state):
                 self.options.tty = tty
                 self.options.no_tty = not tty
@@ -31,6 +33,7 @@ class RunCLI(unittest.TestCase):
                 self.client.call.side_effect = [
                     {"state": state, "pid": 1234},
                     {"events": events, "next": len(events), "complete": True, "exitCode": code},
+                    acknowledgement,
                 ]
                 stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
                 stderr = io.TextIOWrapper(io.BytesIO(), write_through=True)
@@ -46,6 +49,7 @@ class RunCLI(unittest.TestCase):
                 self.assertEqual(self.client.call.call_args_list, [
                     mock.call("GET", self.route),
                     mock.call("GET", self.route + "/events?after=0"),
+                    mock.call("GET", self.route + "/events?after=" + str(len(events)), timeout=1),
                 ])
 
     def test_still_rejects_unlaunched_requests(self):

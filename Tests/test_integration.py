@@ -130,6 +130,18 @@ class Integration(unittest.TestCase):
             finally:
                 self.stop_helper(browser)
 
+    def test_history_capacity_preserves_unread_output_and_active_requests(self):
+        fixture = pathlib.Path(self.temp.name) / "history-capacity"
+        sources = [ROOT / "Sources" / name for name in ("Diagnostics.swift", "Execution.swift", "Core.swift")]
+        command = ["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-module-cache-path", BUILD_DIR / "module-cache",
+                   "-import-objc-header", ROOT / "Sources/Native.h", *sources,
+                   ROOT / "Tests/fixtures/history_capacity.swift", BUILD_DIR / "Native.o", "-o", fixture]
+        build = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, build.returncode, build.stderr)
+        result = subprocess.run([fixture, self.temp.name], capture_output=True, text=True, timeout=20)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("Finished history was reclaimed", result.stdout)
+
     def test_01_roles_and_fingerprint(self):
         request = self.submit(["-c", "print('approved')"])
         for action in ("approve", "retry", "deny"):

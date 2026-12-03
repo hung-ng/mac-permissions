@@ -41,7 +41,7 @@ def read_fixture(client, path):
             except APIError as error:
                 if error.status == 409 and str(error) == "Unknown route or request":
                     request = None
-                    print("Helper restarted. The same read needs fresh owner approval.", file=sys.stderr)
+                    print("The previous request is no longer available. The same read needs fresh owner approval.", file=sys.stderr)
                 else:
                     raise
             time.sleep(.2)
@@ -142,6 +142,11 @@ def run(client, options):
                 output.write(base64.b64decode(event["data"])); output.flush()
             cursor = result["next"]
             if result.get("complete"):
+                if result["events"]:
+                    try:
+                        client.call("GET", route + "/events?after=" + str(cursor), timeout=1)
+                    except APIError:
+                        pass
                 if result.get("problem"):
                     print(result["problem"], file=sys.stderr)
                     return 74
