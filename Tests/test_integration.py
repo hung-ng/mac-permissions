@@ -512,6 +512,96 @@ class Integration(unittest.TestCase):
                 self.assertEqual(1, traffic.count(("POST", route + "/cancel")))
                 self.assertIn(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]), traffic)
 
+    def test_cli_recovers_submissions_when_replies_stay_open(self):
+        upstream_port = self.port
+        folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-stalled-reply"
+        folder.mkdir()
+        marker = folder / "probe.txt"
+        marker.write_bytes(b"fixture result\n")
+        script = """
+import mpctl
+import sys
+mpctl.RECONNECT_WINDOW = .6
+try:
+    sys.exit(mpctl.main())
+except (mpctl.APIError, OSError, ValueError) as error:
+    print(error, file=sys.stderr)
+    sys.exit(69)
+"""
+        cases = [("launch", ["run", "--no-tty", "--", "/usr/bin/printf", "launch result"], b"launch result"),
+                 ("read", ["read-fixture", marker], marker.read_bytes())]
+        for name, arguments, expected in cases:
+            with self.subTest(operation=name):
+                traffic = []
+                submitted = []
+                lookup_started = threading.Event()
+                stop_reply = threading.Event()
+
+                class StalledSubmission(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def relay(self):
+                        body, status, payload = forward_to_helper(self, upstream_port)
+                        traffic.append((self.command, self.path))
+                        submission = self.command == "POST" and self.path == "/v1/requests" and status == 200
+                        if submission:
+                            submitted.append((json.loads(payload), json.loads(body)["submissionID"]))
+                        if self.command == "GET" and self.path.startswith("/v1/requests?submissionID="):
+                            lookup_started.set()
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        if submission:
+                            try:
+                                for byte in payload:
+                                    self.wfile.write(bytes([byte]))
+                                    if stop_reply.wait(.03):
+                                        return
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
+                        else:
+                            self.wfile.write(payload)
+
+                    do_GET = do_POST = relay
+
+                with http.server.ThreadingHTTPServer(("127.0.0.1", 0), StalledSubmission) as relay:
+                    thread = threading.Thread(target=relay.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        command = [sys.executable, "-c", script, "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                                   "--token-file", self.state / "launcher.token", *arguments]
+                        env = dict(os.environ, PYTHONPATH=str(ROOT / "client"))
+                        with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE) as process:
+                            try:
+                                self.assertTrue(lookup_started.wait(4), "CLI stayed blocked on the submission reply")
+                                self.assertEqual(1, len(submitted))
+                                request, submission_id = submitted[0]
+                                self.assertIn(("GET", "/v1/requests?submissionID=" + submission_id), traffic)
+                                route = "/v1/requests/" + request["id"]
+                                self.assertEqual("pending", self.owner.call("GET", route)["state"])
+                                if self.expect_submission_lookup:
+                                    self.approve(request)
+                                out, err = process.communicate(timeout=5)
+                                if self.expect_submission_lookup:
+                                    self.assertEqual(0, process.returncode, err)
+                                    self.assertEqual(expected, out)
+                                else:
+                                    self.assertEqual(69, process.returncode, err)
+                                    self.assertIn(b"Could not confirm", err)
+                                    self.assertEqual(b"", out)
+                                    self.assertEqual("pending", self.owner.call("GET", route)["state"])
+                                self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                            finally:
+                                stop_reply.set()
+                                if process.poll() is None:
+                                    process.kill()
+                                    process.wait(5)
+                    finally:
+                        relay.shutdown()
+                        thread.join(timeout=3)
+
     def test_09_loopback_http_auth_and_browser_boundary(self):
         for headers, expected in [({},401), ({"Authorization":"Bearer " + self.owner.token,"Origin":"https://attacker.invalid"},403),
                 ({"Authorization":"Bearer " + self.owner.token,"Host":"attacker.invalid"},403)]:

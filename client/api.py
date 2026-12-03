@@ -150,9 +150,9 @@ class Client:
             if not requests or cursor != requests[-1]["id"]:
                 raise InvalidResponse("Helper returned an invalid next request history cursor")
 
-    def submit(self, executable, args, cwd, env, tty=False, **extra):
+    def submit(self, executable, args, cwd, env, tty=False, *, timeout=10, **extra):
         return self.call("POST", "/v1/requests", dict(operation="launch", executable=executable,
-            args=args, cwd=cwd, env=env, tty=tty, **extra))
+            args=args, cwd=cwd, env=env, tty=tty, **extra), timeout=timeout)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
