@@ -340,12 +340,14 @@ class NativeConnection(unittest.TestCase):
         wrong_role = self.changed_profile(name="Wrong role", ownerToken=(self.state / "launcher.token").read_text().strip())
         malformed = self.changed_profile(version=0)
         malformed.chmod(0o644)
+        invalid_digest = self.changed_profile(helperSHA256="g" * 64)
+        invalid_digest.chmod(0o644)
         valid = self.changed_profile(name="Verified pairing")
         valid.chmod(0o644)
         original_digest = hashlib.sha256(saved.read_bytes()).hexdigest()
 
         for candidate, error in ((bad_pin, "The helper binary changed"), (wrong_role, "Owner view unavailable"),
-                                 (malformed, "Invalid connection profile")):
+                                 (malformed, "Invalid connection profile"), (invalid_digest, "Invalid connection profile")):
             with self.subTest(error=error):
                 result = subprocess.run([self.controller, "--smoke", "--profile", candidate, "--smoke-saved-profile", saved],
                                         capture_output=True, text=True, timeout=15)
@@ -357,6 +359,7 @@ class NativeConnection(unittest.TestCase):
                 self.assertEqual(original_digest, hashlib.sha256(saved.read_bytes()).hexdigest())
 
         self.assertEqual(0o644, malformed.stat().st_mode & 0o777)
+        self.assertEqual(0o644, invalid_digest.stat().st_mode & 0o777)
         result = subprocess.run([self.controller, "--smoke", "--profile", valid, "--smoke-saved-profile", saved],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
@@ -401,10 +404,13 @@ class NativeConnection(unittest.TestCase):
 
     def test_23_new_selection_supersedes_unverified_first_import(self):
         saved = self.folder / "first-import.macpermissions"
+        first = self.changed_profile()
+        first.chmod(0o700)
         malformed = self.changed_profile(version=0)
-        result = subprocess.run([self.controller, "--smoke", "--profile", self.profile, "--smoke-saved-profile", saved,
+        result = subprocess.run([self.controller, "--smoke", "--profile", first, "--smoke-saved-profile", saved,
                                  "--smoke-replacement-profile", malformed],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(1, result.returncode, result.stderr + result.stdout)
         self.assertIn("Invalid connection profile", json.loads(result.stdout)["connectionFileStatus"])
         self.assertFalse(saved.exists())
+        self.assertEqual(0o600, first.stat().st_mode & 0o777)
