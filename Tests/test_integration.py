@@ -606,6 +606,72 @@ class Integration(unittest.TestCase):
         finally:
             if process.poll() is None:process.kill();process.wait()
 
+    def test_read_fixture_recovers_an_accepted_request_after_a_lost_reply(self):
+        folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-lost-reply"
+        folder.mkdir()
+        marker = folder / "probe.txt"
+        marker.write_bytes(b"disposable read\n")
+        upstream_port = self.port
+        traffic = []
+        submitted = []
+        followup = threading.Event()
+
+        class DropReadReply(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                body, status, payload = forward_to_helper(self, upstream_port)
+                traffic.append((self.command, self.path))
+                if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                    submitted.append((json.loads(payload), json.loads(body).get("submissionID")))
+                    if len(submitted) == 1:
+                        self.close_connection = True
+                        return
+                    followup.set()
+                if self.command == "GET" and self.path.startswith("/v1/requests?submissionID="):
+                    followup.set()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = relay
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropReadReply) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                           "--token-file", self.state / "launcher.token", "read-fixture", marker]
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    try:
+                        self.assertTrue(followup.wait(6), "The CLI did not respond to the dropped reply")
+                        self.assertEqual(1, len(submitted), "The CLI submitted a second read for approval")
+                        first, submission_id = submitted[0]
+                        self.assertIsInstance(submission_id, str)
+                        self.assertIn(("GET", "/v1/requests?submissionID=" + submission_id), traffic)
+                        if self.expect_submission_lookup:
+                            self.assertEqual("succeeded", self.approve(first)["state"])
+                        out, err = process.communicate(timeout=6)
+                        if self.expect_submission_lookup:
+                            self.assertEqual(0, process.returncode, err)
+                            self.assertEqual(marker.read_bytes(), out)
+                        else:
+                            self.assertEqual(69, process.returncode, err)
+                            self.assertEqual(b"", out)
+                            self.assertIn(b"Could not confirm read submission", err)
+                            request = self.owner.call("GET", "/v1/requests/" + first["id"])
+                            self.assertEqual("pending", request["state"])
+                        self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
+
     def test_16_late_cancel_preserves_completed_and_denied_requests(self):
         for state, code in (("succeeded", 0), ("failed", 7), ("denied", None)):
             with self.subTest(state=state):
