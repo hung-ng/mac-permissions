@@ -297,7 +297,7 @@ def send_input(client, path, data, sequence, interrupted):
 
 def submit_fixture_read(client, path, submission):
     body = dict(operation="read-fixture", path=path, submissionID=submission.id)
-    post = partial(client.call, "POST", "/v1/requests", body, before_send=submission.begin)
+    post = partial(client.call, "POST", "/v1/requests", body, before_transmit=submission.begin)
     try:
         request = bounded_http_request(post)
         if not has_request_id(request):
@@ -319,11 +319,12 @@ def read_fixture(client, path):
     last_state = None
     interrupted = threading.Event()
     cancel_signal = 0
+    handling_interrupts = True
     previous = {}
 
     def interrupt(signum, _frame):
         nonlocal cancel_signal
-        if not cancel_signal:
+        if handling_interrupts and not cancel_signal:
             cancel_signal = signum
             interrupted.set()
             raise FixtureReadInterrupted()
@@ -358,6 +359,7 @@ def read_fixture(client, path):
                 if state == "succeeded":
                     sys.stdout.buffer.write(base64.b64decode(value["result"]["data"]))
                     sys.stdout.buffer.flush()
+                    handling_interrupts = False
                     return 0
                 if state not in ("pending", "blocked"):
                     raise APIError("Read did not succeed: " + state)
@@ -376,6 +378,7 @@ def read_fixture(client, path):
             raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
         return 128 + cancel_signal
     except BaseException:
+        handling_interrupts = False
         if request is not None:
             try:
                 cancel_request(client, request["id"])
@@ -383,6 +386,7 @@ def read_fixture(client, path):
                 pass
         raise
     finally:
+        handling_interrupts = False
         for number, handler in previous.items():
             signal.signal(number, handler)
 
@@ -561,7 +565,7 @@ def run(client, options):
     input_interrupted = threading.Event()
 
     def submit_launch(**request_options):
-        return client.submit(*launch_args, before_send=submission.begin, **request_options, **extra)
+        return client.submit(*launch_args, before_transmit=submission.begin, **request_options, **extra)
 
     def observe_cancellation(attempt):
         nonlocal handled_cancellation, cancellation_view
@@ -643,8 +647,7 @@ def run(client, options):
                 submitting = True
                 if interrupted.is_set():
                     return 128 + cancel_signal
-                candidate = bounded_request(submit_launch, "Timed out waiting for the launch submission reply.",
-                                            request_timeout=RECONNECT_WINDOW)
+                candidate = bounded_http_request(submit_launch)
                 if not has_request_id(candidate):
                     raise InvalidResponse("The helper did not return a request ID.")
                 request = candidate

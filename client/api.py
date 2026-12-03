@@ -59,39 +59,56 @@ class RequestAbort:
             connection.close()
 
 
-def interruptible_connection(factory, abort, host, **options):
+def interruptible_connection(factory, abort, before_transmit, host, **options):
     connection = factory(host, **options)
-    create_socket = connection._create_connection
+    if abort is not None:
+        create_socket = connection._create_connection
 
-    def connect(*args, **kwargs):
-        connected_socket = create_socket(*args, **kwargs)
-        try:
-            abort.attach(connected_socket)
-        except BaseException:
-            connected_socket.close()
-            raise
-        return connected_socket
+        def connect(*args, **kwargs):
+            connected_socket = create_socket(*args, **kwargs)
+            try:
+                abort.attach(connected_socket)
+            except BaseException:
+                connected_socket.close()
+                raise
+            return connected_socket
 
-    # Hook the TCP connection before TLS wraps it and urllib starts reading.
-    connection._create_connection = connect
+        # Attach to TCP before TLS wraps the socket.
+        connection._create_connection = connect
+    if before_transmit is not None:
+        send_data = connection.send
+
+        def send(data):
+            nonlocal before_transmit
+            if before_transmit is not None:
+                if connection.sock is None:
+                    connection.connect()
+                # Connection setup, including the TLS handshake, cannot submit a request.
+                before_transmit()
+                before_transmit = None
+            return send_data(data)
+
+        connection.send = send
     return connection
 
 
 class InterruptibleHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, request):
         abort = getattr(request, "abort", None)
-        if abort is None:
+        before_transmit = getattr(request, "before_transmit", None)
+        if abort is None and before_transmit is None:
             return super().http_open(request)
-        return self.do_open(partial(interruptible_connection, http.client.HTTPConnection, abort), request)
+        return self.do_open(partial(interruptible_connection, http.client.HTTPConnection, abort, before_transmit), request)
 
 
 class InterruptibleHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, request):
         abort = getattr(request, "abort", None)
-        if abort is None:
+        before_transmit = getattr(request, "before_transmit", None)
+        if abort is None and before_transmit is None:
             return super().https_open(request)
-        return self.do_open(partial(interruptible_connection, http.client.HTTPSConnection, abort), request,
-                            context=self._context)
+        return self.do_open(partial(interruptible_connection, http.client.HTTPSConnection, abort, before_transmit),
+                            request, context=self._context)
 
 
 def has_invalid_url_text(value, delimiters):
@@ -147,13 +164,14 @@ class Client:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
                                                   InterruptibleHTTPHandler(), InterruptibleHTTPSHandler())
 
-    def call(self, method, path, body=None, *, timeout=10, before_send=None, abort=None):
+    def call(self, method, path, body=None, *, timeout=10, before_send=None, before_transmit=None, abort=None):
         if not path.startswith("/v1/"):
             raise APIError("Only version 1 API paths are supported")
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         request = urllib.request.Request(self.endpoint + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
         request.abort = abort
+        request.before_transmit = before_transmit
         if before_send is not None:
             before_send()
         try:
@@ -227,9 +245,11 @@ class Client:
             if not requests or cursor != requests[-1]["id"]:
                 raise InvalidResponse("Helper returned an invalid next request history cursor")
 
-    def submit(self, executable, args, cwd, env, tty=False, *, timeout=10, before_send=None, **extra):
+    def submit(self, executable, args, cwd, env, tty=False, *, timeout=10, before_send=None, before_transmit=None,
+               abort=None, **extra):
         return self.call("POST", "/v1/requests", dict(operation="launch", executable=executable,
-            args=args, cwd=cwd, env=env, tty=tty, **extra), timeout=timeout, before_send=before_send)
+            args=args, cwd=cwd, env=env, tty=tty, **extra), timeout=timeout, before_send=before_send,
+            before_transmit=before_transmit, abort=abort)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
