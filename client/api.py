@@ -72,14 +72,14 @@ class Client:
         # No environment proxy can intercept bearer credentials or local helper traffic.
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, *, timeout=10):
         if not path.startswith("/v1/"):
             raise APIError("Only version 1 API paths are supported")
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         request = urllib.request.Request(self.endpoint + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
         try:
-            with self.opener.open(request, timeout=10) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 try:
                     value = json.load(response)
                 except ValueError as error:
