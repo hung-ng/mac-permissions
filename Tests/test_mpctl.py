@@ -235,30 +235,41 @@ class RunCLI(unittest.TestCase):
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
         ])
 
-    def test_confirmed_early_cancellation_after_both_replies_are_lost(self):
+    def test_uses_terminal_readback_after_both_cancellation_replies_are_lost(self):
         def interrupt_submit(*args, **options):
             options["before_send"]()
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
 
-        self.client.submit.side_effect = interrupt_submit
-        cancelled = {"id": "test-request", "state": "cancelled"}
-        self.client.call.side_effect = [
-            {"id": "test-request", "submissionID": self.submission_id, "state": "pending"},
-            Unavailable("First cancellation reply lost"),
-            Unavailable("Second cancellation reply lost"),
-            cancelled,
-            cancelled,
-        ]
-        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
-                mock.patch.object(sys, "stderr", io.StringIO()):
-            self.assertEqual(130, run(self.client, self.options))
-        self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.submission_lookup, timeout=2),
-            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
-            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
-            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
-            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
-        ])
+        cases = (({"state": "cancelled"}, 130), ({"state": "succeeded", "pid": 1234}, 0),
+                 ({"state": "failed", "pid": 1234}, 7))
+        for terminal, exit_status in cases:
+            with self.subTest(state=terminal["state"]):
+                self.client.reset_mock()
+                self.client.submit.side_effect = interrupt_submit
+                replies = [
+                    {"id": "test-request", "submissionID": self.submission_id, "state": "pending"},
+                    Unavailable("First cancellation reply lost"),
+                    Unavailable("Second cancellation reply lost"),
+                    dict(terminal, id="test-request"),
+                ]
+                calls = [
+                    mock.call("GET", self.submission_lookup, timeout=2),
+                    mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
+                    mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
+                    mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
+                ]
+                if "pid" in terminal:
+                    event = {"stream": "stdout", "data": base64.b64encode(b"finished\n").decode()}
+                    replies.extend([{"events": [event], "next": 1, "complete": True, "exitCode": exit_status}, {}])
+                    calls.extend([mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
+                                  mock.call("GET", self.route + "/events?after=1", timeout=1)])
+                self.client.call.side_effect = replies
+                stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+                with stdout, mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                        mock.patch.multiple(sys, stdout=stdout, stderr=io.StringIO()):
+                    self.assertEqual(exit_status, run(self.client, self.options))
+                    self.assertEqual(b"finished\n" if "pid" in terminal else b"", stdout.buffer.getvalue())
+                self.assertEqual(calls, self.client.call.call_args_list)
 
     def test_interrupt_during_worker_start_prevents_late_launch_dispatch(self):
         def interrupt_start():
@@ -369,6 +380,35 @@ class RunCLI(unittest.TestCase):
             self.assertEqual(143, run(self.client, self.options))
         self.assertEqual(3, cancellations)
         self.assertEqual(3, polls)
+
+    def test_signal_cancels_pending_launch_while_an_approval_poll_is_blocked(self):
+        release_poll = threading.Event()
+        poll_returned = threading.Event()
+        status_reads = 0
+
+        def call(method, path, body=None, **options):
+            nonlocal status_reads
+            if method == "POST":
+                self.assertEqual(self.route + "/cancel", path)
+                self.assertFalse(poll_returned.is_set(), "Cancellation waited for the blocked poll")
+                return {"ok": True}
+            self.assertEqual(self.route, path)
+            status_reads += 1
+            if status_reads == 1:
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                release_poll.wait(2)
+                poll_returned.set()
+                return {"state": "pending"}
+            return {"state": "cancelled"}
+
+        self.client.call.side_effect = call
+        try:
+            with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch("mpctl.RECONNECT_WINDOW", .8):
+                self.assertEqual(130, run(self.client, self.options))
+            self.assertEqual(2, status_reads)
+        finally:
+            release_poll.set()
+            self.assertTrue(poll_returned.wait(2))
 
     def test_submission_lookup_deadline_bounds_a_slow_response(self):
         release = threading.Event()

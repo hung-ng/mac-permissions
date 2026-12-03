@@ -710,7 +710,9 @@ class Integration(unittest.TestCase):
         upstream_port = self.port
         accepted = threading.Event()
         output_ready = threading.Event()
+        cancel_started = threading.Event()
         stop_reply = threading.Event()
+        poll_closed = threading.Event()
         closed = [threading.Event(), threading.Event()]
         request = {}
         traffic = []
@@ -727,33 +729,48 @@ class Integration(unittest.TestCase):
                     request.update(json.loads(payload))
                     accepted.set()
                 route = "/v1/requests/" + request.get("id", "")
-                if self.path.startswith(route + "/events?") and status == 200 and json.loads(payload)["events"]:
-                    output_ready.set()
+                slow_poll = (self.path.startswith(route + "/events?") and status == 200
+                             and not output_ready.is_set() and json.loads(payload)["events"])
                 cancel_path = route + "/cancel"
                 attempts = traffic.count(("POST", cancel_path))
                 if self.command == "GET" and self.path == route and attempts == len(closed):
-                    closed_at_readback.append(all(connection.wait(.3) for connection in closed))
-                slow = self.command == "POST" and self.path == cancel_path and status == 200 and attempts <= len(closed)
+                    closed_at_readback.append(all(connection.wait(.2) for connection in [poll_closed, *closed]))
+                slow_cancel = (self.command == "POST" and self.path == cancel_path and status == 200
+                               and attempts <= len(closed))
+                slow = poll_closed if slow_poll else closed[attempts - 1] if slow_cancel else None
                 if slow:
                     payload = b" " * 256 + payload
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 if slow:
+                    if slow_poll:
+                        output_ready.set()
+                    else:
+                        cancel_started.set()
                     try:
                         for byte in payload:
                             self.wfile.write(bytes([byte]))
                             if stop_reply.wait(.03):
                                 return
                     except (BrokenPipeError, ConnectionResetError):
-                        closed[attempts - 1].set()
+                        slow.set()
                 else:
                     self.wfile.write(payload)
 
             do_GET = do_POST = relay
 
         cli = "import mpctl, sys; mpctl.RECONNECT_WINDOW = .8; sys.exit(mpctl.main())"
-        tool = "import signal; signal.alarm(12); print('before cancellation', flush=True); signal.pause()"
+        tool = (
+            "import signal, sys\n"
+            "def stop(signum, _frame):\n"
+            "    print('during cancellation', flush=True)\n"
+            "    sys.exit(128 + signum)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "signal.alarm(12)\n"
+            "print('before cancellation', flush=True)\n"
+            "signal.pause()\n"
+        )
         env = dict(os.environ, PYTHONPATH=str(ROOT / "client"))
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowCancel) as relay:
             thread = threading.Thread(target=relay.serve_forever, daemon=True)
@@ -769,18 +786,25 @@ class Integration(unittest.TestCase):
                         self.approve(request)
                         self.assertTrue(output_ready.wait(4), "The CLI did not start polling the running command")
                         process.send_signal(signal.SIGINT)
+                        self.assertTrue(cancel_started.wait(.45), "Cancellation waited behind a stalled output poll")
                         self.assertTrue(all(connection.wait(3) for connection in closed),
                                         "The CLI did not close both stalled cancellation replies")
                         out, err = process.communicate(timeout=3)
                         self.assertEqual(143, process.returncode, err)
-                        self.assertEqual(b"before cancellation\n", out)
+                        self.assertEqual(b"before cancellation\nduring cancellation\n", out)
+                        self.assertNotIn(b"Could not confirm cancellation", err)
+                    except BaseException:
+                        if request:
+                            try:
+                                self.launcher.call("POST", "/v1/requests/" + request["id"] + "/cancel", {}, timeout=2)
+                            except APIError:
+                                pass
+                        raise
                     finally:
                         stop_reply.set()
                         if process.poll() is None:
                             process.kill()
                             process.wait(5)
-                            if request:
-                                self.launcher.call("POST", "/v1/requests/" + request["id"] + "/cancel", {}, timeout=2)
             finally:
                 relay.shutdown()
                 thread.join(timeout=3)

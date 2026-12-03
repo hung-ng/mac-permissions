@@ -44,7 +44,7 @@ The request ID is also the session ID.
 - `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY.
 - `POST /v1/requests/{id}/cancel` cancels pending or blocked requests and sends SIGTERM to running tools' process groups, followed by SIGKILL after two seconds if needed. A repeated or late cancellation returns `{"ok":true}` and preserves the recorded outcome.
 
-When interrupted, `mpctl run` sends cancellation before its next poll. It gives each cancellation reply five seconds and closes the connection at the deadline. If both attempts have uncertain replies, it reads the same request to check for a recorded cancellation. The CLI still drains the tool's remaining output and returns its exit code.
+When interrupted, `mpctl run` stops waiting on any approval or output poll and sends cancellation. It gives each cancellation reply five seconds and closes the connection at the deadline. If both attempts have uncertain replies, it reads the same request to check whether it was cancelled or the tool already exited. The CLI still drains the tool's remaining output and returns its exit code.
 
 When a launched request reports `sequencedInput: true`, a launcher can add an integer `sequence` to each input frame, starting at 0. Send the next frame only after the response acknowledges it with `nextSequence`. After a lost response, retry the last frame with the same sequence, bytes, and EOF flag. The helper acknowledges that repeat without a second write. Use one input mode for the life of the session. When a sequenced write fails partway, the helper closes input to protect against resending bytes already accepted by the tool.
 

@@ -30,6 +30,10 @@ class SubmissionInterrupted(Exception):
     pass
 
 
+class PollInterrupted(Exception):
+    pass
+
+
 def connection_interrupted(error):
     return isinstance(error, Unavailable) or error.status in (502, 503, 504)
 
@@ -71,7 +75,7 @@ def retry_session_operation(operation, *, interrupted=None, deadline=None, repor
             return value
 
 
-def bounded_http_request(request, *, timeout=None, deadline=None):
+def bounded_http_request(request, *, timeout=None, deadline=None, await_reply=None):
     timeout = RECONNECT_WINDOW if timeout is None else timeout
     reply_deadline = time.monotonic() + timeout
     if deadline is not None:
@@ -79,7 +83,8 @@ def bounded_http_request(request, *, timeout=None, deadline=None):
     abort = RequestAbort()
     try:
         return bounded_request(partial(request, abort=abort),
-                               "Timed out waiting for the helper reply.", request_timeout=timeout, deadline=reply_deadline)
+                               "Timed out waiting for the helper reply.", request_timeout=timeout,
+                               deadline=reply_deadline, await_reply=await_reply)
     finally:
         abort.abort()
 
@@ -88,9 +93,13 @@ def read_reply(client, path, *, timeout=None, deadline=None):
     return bounded_http_request(partial(client.call, "GET", path), timeout=timeout, deadline=deadline)
 
 
-def read_existing_request(client, path, *, interrupted=None, deadline=None):
-    return retry_session_operation(lambda **options: read_reply(client, path, deadline=deadline, **options),
-                                   interrupted=interrupted, deadline=deadline)
+def read_existing_request(client, path, *, interrupted=None, deadline=None, await_reply=None):
+    get = partial(client.call, "GET", path)
+
+    def poll(**options):
+        return bounded_http_request(get, deadline=deadline, await_reply=await_reply, **options)
+
+    return retry_session_operation(poll, interrupted=interrupted, deadline=deadline)
 
 
 def has_request_id(request):
@@ -98,7 +107,8 @@ def has_request_id(request):
     return isinstance(request_id, str) and bool(request_id)
 
 
-def bounded_request(request, timeout_message, *, request_timeout, deadline=None, retry_reads=False, report_reconnect=True):
+def bounded_request(request, timeout_message, *, request_timeout, deadline=None, retry_reads=False,
+                    report_reconnect=True, await_reply=None):
     if deadline is None:
         deadline = time.monotonic() + RECONNECT_WINDOW
     stopped = threading.Event()
@@ -125,7 +135,8 @@ def bounded_request(request, timeout_message, *, request_timeout, deadline=None,
     try:
         # A reply that arrives in small chunks can outlast the socket timeout.
         threading.Thread(target=receive_reply, daemon=True).start()
-        result = outcome.get(timeout=max(0, deadline - time.monotonic()))
+        receive = outcome.get if await_reply is None else partial(await_reply, outcome)
+        result = receive(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty:
         raise Unavailable(timeout_message) from None
     finally:
@@ -323,14 +334,14 @@ def dump(value):
     print(json.dumps(value, indent=2, sort_keys=True))
 
 
-def wait_request(client, request, *, interrupted=None, before_poll=None):
+def wait_request(client, request, *, poll=None):
     request_id = request["id"]
     print("Waiting for owner approval of request " + request_id, file=sys.stderr)
     deadline = time.monotonic() + 610
+    if poll is None:
+        poll = partial(read_existing_request, client)
     while True:
-        if before_poll is not None:
-            before_poll()
-        value = read_existing_request(client, "/v1/requests/" + request_id, interrupted=interrupted, deadline=deadline)
+        value = poll("/v1/requests/" + request_id, deadline=deadline)
         state = value["state"]
         if state != "pending":
             return value
@@ -377,7 +388,9 @@ def run(client, options):
     submission_started = False
     submission_gate = threading.Lock()
     cancel_requested = False
-    cancel_sent = False
+    cancellation_resolved = False
+    cancellation_view = None
+    poll_outcome = None
     early_cancel_failed = False
     cancel_signal = 0
     interrupted = threading.Event()
@@ -397,10 +410,10 @@ def run(client, options):
         return client.submit(*launch_args, before_send=begin_submission_send, **request_options, **extra)
 
     def cancel_request():
-        nonlocal cancel_requested, cancel_sent
+        nonlocal cancel_requested, cancellation_resolved, cancellation_view
         cancel_requested = False
-        if route is None or cancel_sent:
-            return cancel_sent
+        if route is None or cancellation_resolved:
+            return cancellation_resolved
         post = partial(client.call, "POST", route + "/cancel", {})
         for _ in range(2):
             try:
@@ -410,18 +423,47 @@ def run(client, options):
                 if not reply_unavailable(error):
                     return False
             else:
-                cancel_sent = True
+                cancellation_resolved = True
                 return True
         try:
             observed = read_reply(client, route)
         except APIError:
             return False
-        cancel_sent = observed.get("id") == request["id"] and observed.get("state") == "cancelled"
-        return cancel_sent
+        state = observed.get("state")
+        finished = observed.get("pid") is not None and state in ("succeeded", "failed")
+        if observed.get("id") == request["id"] and (state == "cancelled" or finished):
+            cancellation_view = observed
+            cancellation_resolved = True
+        return cancellation_resolved
 
     def process_cancellation():
         if cancel_requested and not cancel_request():
             print(f"Could not confirm cancellation of request {request['id']}.", file=sys.stderr)
+
+    def await_poll(outcome, *, timeout):
+        nonlocal poll_outcome
+        poll_outcome = outcome
+        try:
+            if not cancel_requested:
+                reply = outcome.get(timeout=timeout)
+                if not cancel_requested:
+                    return reply
+            raise PollInterrupted()
+        finally:
+            poll_outcome = None
+
+    def poll_session(path, *, deadline=None):
+        while True:
+            process_cancellation()
+            if path == route and cancellation_view is not None:
+                return cancellation_view
+            try:
+                return read_existing_request(client, path, interrupted=interrupted, deadline=deadline, await_reply=await_poll)
+            except PollInterrupted:
+                continue
+            except APIError:
+                if not cancel_requested:
+                    raise
 
     def cancel(signum, _frame):
         nonlocal cancel_signal, cancel_requested
@@ -430,8 +472,10 @@ def run(client, options):
             cancel_signal = signum
             interrupted.set()
         if route is not None:
-            # The signal can interrupt Python while it is starting an HTTP worker.
             cancel_requested = True
+            # Wake the main thread without creating a worker from the signal handler.
+            if poll_outcome is not None:
+                poll_outcome.put(None)
         elif submitting and first_signal:
             raise SubmissionInterrupted()
 
@@ -497,7 +541,7 @@ def run(client, options):
         if interrupted.is_set() and not cancel_request():
             early_cancel_failed = True
             raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
-        value = wait_request(client, request, interrupted=interrupted, before_poll=process_cancellation)
+        value = wait_request(client, request, poll=poll_session)
         running = value["state"] == "running"
         if not running and value.get("pid") is None:
             if interrupted.is_set() and value["state"] == "cancelled":
@@ -512,10 +556,9 @@ def run(client, options):
             threading.Thread(target=feed, daemon=True).start()
         cursor = 0
         while True:
-            process_cancellation()
             # A poll already in flight when input fails can still report the tool as running.
             confirm_input_failure = input_interrupted.is_set()
-            result = read_existing_request(client, route + "/events?after=" + str(cursor), interrupted=interrupted)
+            result = poll_session(route + "/events?after=" + str(cursor))
             for event in result["events"]:
                 output = sys.stderr.buffer if event["stream"] == "stderr" else sys.stdout.buffer
                 output.write(base64.b64decode(event["data"])); output.flush()
