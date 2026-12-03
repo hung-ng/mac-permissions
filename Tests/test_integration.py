@@ -768,16 +768,26 @@ class Integration(unittest.TestCase):
         with self.assertRaisesRegex(APIError, "Output cursor is no longer available"):
             self.launcher.call("GET", "/v1/requests/" + request["id"] + "/events?after=0")
 
-    def test_cli_cancels_an_accepted_launch_before_receiving_its_id(self):
+    def test_cli_cancels_the_same_request_when_interrupted(self):
         upstream_port = self.port
-        for phase, number in (("submission", signal.SIGINT), ("lookup", signal.SIGTERM)):
-            with self.subTest(phase=phase):
+        folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-interrupted-read"
+        folder.mkdir()
+        marker = folder / "probe.txt"
+        marker.write_bytes(b"pending read")
+        launch = ("run", "--no-tty", "--", "/usr/bin/true")
+        read = ("read-fixture", marker)
+        phases = [(read, "approval", signal.SIGHUP)]
+        if self.expect_submission_lookup:
+            phases.extend([(launch, "submission", signal.SIGINT), (launch, "lookup", signal.SIGTERM),
+                           (read, "submission", signal.SIGINT), (read, "lookup", signal.SIGTERM)])
+        for arguments, phase, number in phases:
+            with self.subTest(action=arguments[0], phase=phase):
                 traffic = []
                 accepted = {}
                 waiting = threading.Event()
                 release = threading.Event()
 
-                class HoldLaunchReply(http.server.BaseHTTPRequestHandler):
+                class HoldRequestReply(http.server.BaseHTTPRequestHandler):
                     def log_message(self, *args):
                         pass
 
@@ -789,29 +799,42 @@ class Integration(unittest.TestCase):
                             if phase == "submission":
                                 waiting.set()
                                 release.wait(16)
-                            self.close_connection = True
-                            return
-                        if phase == "lookup" and self.command == "GET" and self.path.startswith("/v1/requests?submissionID="):
+                            if phase != "approval":
+                                self.close_connection = True
+                                return
+                        lookup = self.command == "GET" and self.path.startswith("/v1/requests?submissionID=")
+                        if phase == "lookup" and lookup and traffic.count(("GET", self.path)) == 1:
                             waiting.set()
                             release.wait(8)
+                        route = "/v1/requests/" + accepted.get("id", "")
+                        if phase == "approval":
+                            if self.command == "GET" and self.path == route:
+                                waiting.set()
+                                release.wait(8)
+                            if self.command == "POST" and self.path == route + "/cancel" and traffic.count(("POST", self.path)) == 1:
+                                self.close_connection = True
+                                return
                         self.send_response(status)
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
-                        self.wfile.write(payload)
+                        try:
+                            self.wfile.write(payload)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
 
                     do_GET = do_POST = relay
 
-                with http.server.ThreadingHTTPServer(("127.0.0.1", 0), HoldLaunchReply) as relay:
+                with http.server.ThreadingHTTPServer(("127.0.0.1", 0), HoldRequestReply) as relay:
                     relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
                     relay_thread.start()
                     try:
                         command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
-                                   "--token-file", self.state / "launcher.token", "run", "--no-tty", "--", "/usr/bin/true"]
+                                   "--token-file", self.state / "launcher.token", *arguments]
                         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                             try:
                                 self.assertTrue(waiting.wait(6), "The relay did not hold the requested reply")
                                 process.send_signal(number)
-                                if phase == "lookup":
+                                if phase == "lookup" and arguments[0] == "run":
                                     release.set()
                                 out, err = process.communicate(timeout=6)
                                 self.assertEqual(128 + number, process.returncode, err)
@@ -829,8 +852,10 @@ class Integration(unittest.TestCase):
                 self.assertEqual("cancelled", cancelled["state"])
                 self.assertNotIn("pid", cancelled)
                 self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
-                self.assertEqual(1, traffic.count(("POST", route + "/cancel")))
-                self.assertIn(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]), traffic)
+                self.assertEqual(2 if phase == "approval" else 1, traffic.count(("POST", route + "/cancel")))
+                if phase != "approval":
+                    lookups = traffic.count(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]))
+                    self.assertEqual(2 if phase == "lookup" and arguments[0] == "read-fixture" else 1, lookups)
 
     def test_cli_closes_stalled_cancellation_replies_and_drains_output(self):
         upstream_port = self.port
