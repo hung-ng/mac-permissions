@@ -142,32 +142,36 @@ final class Session {
 
         guard input >= 0 else { try fail("Input is closed") }
         inputMode = mode
+        let frame = mode == .sequenced && tty && eof ? data + Data([4]) : data
+        var offset = 0
         // Writes run outside the API queue and may wait for the target to consume input.
         do {
-            try writeInputBytes(data)
-            if eof {
-                if tty { try writeInputBytes(Data([4])) }
-                else { close(input); input = -1 }
+            try frame.withUnsafeBytes { bytes in
+                while offset < frame.count {
+                    let count = write(input, bytes.baseAddress!.advanced(by: offset), frame.count - offset)
+                    if count < 0 && errno == EINTR { continue }
+                    if count <= 0 { try fail("Target input closed") }
+                    offset += count
+                }
             }
         } catch {
             if mode == .sequenced {
                 // The tool may have received a prefix. Close input so that frame cannot be written again.
                 close(input); input = -1
+                if offset > 0 { try fail("The input frame was partially delivered") }
             }
             throw error
         }
-        lastInputReceipt = receipt
-        return receipt.map { $0.sequence + 1 }
-    }
-    private func writeInputBytes(_ data: Data) throws {
-        try data.withUnsafeBytes { bytes in
-            var offset = 0
-            while offset < data.count {
-                let count = write(input, bytes.baseAddress!.advanced(by: offset), data.count - offset)
-                if count < 0 && errno == EINTR { continue }
-                if count <= 0 { try fail("Target input closed") }; offset += count
+        if eof {
+            if !tty {
+                close(input); input = -1
+            } else if mode == .legacy {
+                var eot: UInt8 = 4
+                _ = write(input, &eot, 1)
             }
         }
+        lastInputReceipt = receipt
+        return receipt.map { $0.sequence + 1 }
     }
     @discardableResult
     func cancel() -> Bool {

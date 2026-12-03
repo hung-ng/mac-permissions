@@ -65,19 +65,23 @@ def send_input(client, path, data, sequence, interrupted):
         return
 
     body["sequence"] = sequence
-    attempts = 0
+    delivery_uncertain = False
 
     def send(**options):
-        nonlocal attempts
-        attempts += 1
-        return client.call("POST", path, body, **options)
+        nonlocal delivery_uncertain
+        try:
+            return client.call("POST", path, body, **options)
+        except APIError as error:
+            delivery_uncertain = delivery_uncertain or connection_interrupted(error)
+            raise
 
     try:
         acknowledgement = retry_session_operation(send, interrupted=interrupted)
     except APIError as error:
-        if attempts > 1:
-            raise Unavailable("Could not confirm delivery of the sequenced input frame.") from error
-        raise
+        input_closed = error.status == 409 and str(error) in ("Input is closed", "Target input closed")
+        if input_closed and not delivery_uncertain:
+            raise
+        raise Unavailable("Could not confirm delivery of the sequenced input frame.") from error
     next_sequence = acknowledgement.get("nextSequence")
     if type(next_sequence) is not int or next_sequence != sequence + 1:
         raise Unavailable("The helper did not acknowledge the input sequence.")
