@@ -185,6 +185,15 @@ final class Core {
         if index < ordered.count { response["nextBefore"] = page.last?["id"] }
         return response
     }
+    private func submissionIdentifier(_ value: Any) throws -> String {
+        guard let raw = value as? String, let id = UUID(uuidString: raw) else {
+            try fail("Invalid submission ID")
+        }
+        return id.uuidString.lowercased()
+    }
+    private func submittedRequest(_ submissionID: String) -> [String: Any]? {
+        requests.values.first { $0["submissionID"] as? String == submissionID }
+    }
     func handle(method: String, path: String, query: [String: String], body: [String: Any], role: String) throws -> [String: Any] {
         let owner = role == "owner"
         if method == "GET", path == "/v1/status" {
@@ -207,14 +216,22 @@ final class Core {
             audit("reported", id: id, fingerprint: fingerprint); return report
         }
         if method == "POST", path == "/v1/requests" {
+            let submissionID = try body["submissionID"].map(submissionIdentifier)
+            if let submissionID, submittedRequest(submissionID) != nil { try fail("Submission ID is already in use") }
             let spec = try normalize(body), id = UUID().uuidString.lowercased(), now = clock()
             let fingerprint = digest(try jsonData(spec))
-            let request: [String: Any] = ["id": id, "spec": spec, "fingerprint": fingerprint, "state": "pending", "created": now, "expires": now + 600]
+            var request: [String: Any] = ["id": id, "spec": spec, "fingerprint": fingerprint, "state": "pending", "created": now, "expires": now + 600]
+            request["submissionID"] = submissionID
             try reserveRequestSlot()
             requests[id] = request; audit("requested", id: id, fingerprint: fingerprint); return view(request, owner: owner)
         }
-        if method == "GET", path == "/v1/requests", owner {
-            return try ownerRequests(query)
+        if method == "GET", path == "/v1/requests" {
+            if let raw = query["submissionID"] {
+                let submissionID = try submissionIdentifier(raw)
+                guard let request = submittedRequest(submissionID) else { try fail("Unknown submission") }
+                return view(request, owner: owner)
+            }
+            if owner { return try ownerRequests(query) }
         }
         let parts = path.split(separator: "/").map(String.init)
         guard parts.count >= 3, parts[0] == "v1", parts[1] == "requests", let stored = requests[parts[2]] else { try fail("Unknown route or request") }

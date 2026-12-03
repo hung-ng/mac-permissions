@@ -11,8 +11,9 @@ import threading
 import time
 import termios
 import tty
+import uuid
 
-from api import APIError, Unavailable, Client, default_token
+from api import APIError, InvalidResponse, Unavailable, Client, default_token
 
 RECONNECT_WINDOW = 10
 
@@ -56,6 +57,25 @@ def retry_session_operation(operation, *, interrupted=None, deadline=None):
 def read_existing_request(client, path, *, interrupted=None, deadline=None):
     return retry_session_operation(lambda **options: client.call("GET", path, **options),
                                    interrupted=interrupted, deadline=deadline)
+
+
+def recover_submission(client, submission_id):
+    path = "/v1/requests?submissionID=" + submission_id
+    deadline = time.monotonic() + RECONNECT_WINDOW
+
+    def lookup(**options):
+        options.setdefault("timeout", 2)
+        try:
+            request = client.call("GET", path, **options)
+        except APIError as error:
+            if error.status == 409 and str(error) == "Unknown submission":
+                raise Unavailable(str(error), error.status) from error
+            raise
+        if request.get("submissionID") != submission_id or not isinstance(request.get("id"), str):
+            raise APIError("The helper did not return the matching submission.")
+        return request
+
+    return retry_session_operation(lookup, deadline=deadline)
 
 
 def send_input(client, path, data, sequence, interrupted):
@@ -170,10 +190,23 @@ def run(client, options):
         raise APIError("Executable not found")
     terminal = options.tty or (not options.no_tty and sys.stdin.isatty() and sys.stdout.isatty())
     size = shutil.get_terminal_size((80, 24))
-    extra = dict(argv0=command[0], rows=size.lines, cols=size.columns, context=dict(launcherPID=os.getpid(), launcherPPID=os.getppid()))
+    submission_id = str(uuid.uuid4())
+    extra = dict(argv0=command[0], rows=size.lines, cols=size.columns, submissionID=submission_id,
+                 context=dict(launcherPID=os.getpid(), launcherPPID=os.getppid()))
     if options.failure_json:
         extra["failure"] = json.loads(pathlib.Path(options.failure_json).read_text())
-    request = client.submit(os.path.abspath(executable), command[1:], os.path.abspath(options.cwd), dict(os.environ), terminal, **extra)
+    try:
+        request = client.submit(os.path.abspath(executable), command[1:], os.path.abspath(options.cwd), dict(os.environ), terminal, **extra)
+        if not isinstance(request.get("id"), str):
+            raise InvalidResponse("The helper did not return a request ID.")
+    except APIError as error:
+        if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+            raise
+        print("Launch reply unavailable. Looking up submission " + submission_id, file=sys.stderr)
+        try:
+            request = recover_submission(client, submission_id)
+        except APIError as lookup_error:
+            raise Unavailable(f"Could not confirm launch submission {submission_id}: {lookup_error}") from lookup_error
     request_id = request["id"]
     route = "/v1/requests/" + request_id
     interrupted = threading.Event()

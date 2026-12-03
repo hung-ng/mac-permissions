@@ -18,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD_DIR = pathlib.Path(os.environ.get("MAC_PERMISSIONS_BUILD_DIR", ROOT / "build"))
@@ -144,6 +145,22 @@ class Integration(unittest.TestCase):
         result = subprocess.run([fixture, self.temp.name], capture_output=True, text=True, timeout=20)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("Finished history was reclaimed", result.stdout)
+
+    def test_launch_submission_lookup_returns_only_the_accepted_request(self):
+        submission_id = str(uuid.uuid4())
+        request = self.submit(["-c", "pass"], env={"FIXTURE": "owner only"}, submissionID=submission_id.upper())
+        self.assertNotEqual(submission_id, request["id"])
+        self.assertEqual(submission_id, request["submissionID"])
+        lookup = "/v1/requests?submissionID=" + submission_id
+        self.assertEqual(request, self.launcher.call("GET", lookup))
+        self.assertNotIn("env", self.launcher.call("GET", lookup)["spec"])
+        self.assertEqual({"FIXTURE": "owner only"}, self.owner.call("GET", lookup)["spec"]["env"])
+        with self.assertRaisesRegex(APIError, "Submission ID is already in use"):
+            self.submit(["-c", "pass"], submissionID=submission_id)
+        with self.assertRaisesRegex(APIError, "Invalid submission ID"):
+            self.submit(["-c", "pass"], submissionID="invalid")
+        with self.assertRaisesRegex(APIError, "Unknown submission"):
+            self.launcher.call("GET", "/v1/requests?submissionID=" + str(uuid.uuid4()))
 
     def test_01_roles_and_fingerprint(self):
         request = self.submit(["-c", "print('approved')"])
@@ -323,6 +340,16 @@ class Integration(unittest.TestCase):
                     upstream.close()
                 with lock:
                     traffic.append((self.command, self.path))
+                    if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                        submission = json.loads(payload).get("submissionID")
+                        if submission:
+                            dropped["submission"] = submission
+                            self.close_connection = True
+                            return
+                    if self.command == "GET" and self.path.startswith("/v1/requests?submissionID=") and status == 200:
+                        if "lookup" not in dropped:
+                            dropped["lookup"] = self.path
+                            status, payload = 409, b'{"error":"Unknown submission"}'
                     if self.command == "POST" and self.path.endswith("/input"):
                         frame = json.loads(body)
                         if "sequence" in frame and status == 200:
@@ -390,6 +417,8 @@ class Integration(unittest.TestCase):
                         self.assertEqual(b"first\n" + data + b"second\n", out, err)
                         self.assertEqual(9, process.returncode, err)
                         self.assertGreaterEqual(err.count(b"Reconnected to the same request."), 2)
+                        if "submission" in dropped:
+                            self.assertIn(b"Launch reply unavailable.", err)
                     finally:
                         release.touch()
                         if process.poll() is None:
@@ -402,6 +431,9 @@ class Integration(unittest.TestCase):
         self.assertGreaterEqual(traffic.count(("GET", dropped["approval"])), 2)
         self.assertGreaterEqual(traffic.count(("GET", dropped["output"])), 2)
         self.assertFalse(any(method == "POST" and path.endswith("/cancel") for method, path in traffic))
+        if "submission" in dropped:
+            self.assertEqual("/v1/requests?submissionID=" + dropped["submission"], dropped["lookup"])
+            self.assertGreaterEqual(traffic.count(("GET", dropped["lookup"])), 2)
         if sequenced:
             self.assertEqual({0, 1}, input_frames.keys())
             for frames in input_frames.values():
