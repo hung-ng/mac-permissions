@@ -461,6 +461,7 @@ def run(client, options):
     handled_cancellation = None
     cancellation_view = None
     poll_outcome = None
+    poll_wakeup = object()
     early_cancel_failed = False
     cancel_signal = 0
     interrupted = threading.Event()
@@ -499,7 +500,7 @@ def run(client, options):
         try:
             if not cancellation_pending():
                 reply = outcome.get(timeout=timeout)
-                if not cancellation_pending():
+                if reply is not poll_wakeup and not cancellation_pending():
                     return reply
             raise PollInterrupted()
         finally:
@@ -527,8 +528,8 @@ def run(client, options):
         if cancellation is not None:
             # Queue cancellation even if the main thread is blocked writing output.
             cancellation.request()
-            if poll_outcome is not None:
-                poll_outcome.put(None)
+            if poll_outcome is not None and cancellation_pending():
+                poll_outcome.put(poll_wakeup)
         elif submitting and first_signal:
             raise SubmissionInterrupted()
 

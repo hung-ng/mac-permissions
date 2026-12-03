@@ -710,6 +710,7 @@ class Integration(unittest.TestCase):
         upstream_port = self.port
         accepted = threading.Event()
         output_ready = threading.Event()
+        final_poll_waiting = threading.Event()
         cancel_started = threading.Event()
         stop_reply = threading.Event()
         poll_closed = threading.Event()
@@ -729,8 +730,10 @@ class Integration(unittest.TestCase):
                     request.update(json.loads(payload))
                     accepted.set()
                 route = "/v1/requests/" + request.get("id", "")
-                slow_poll = (self.path.startswith(route + "/events?") and status == 200
-                             and not output_ready.is_set() and json.loads(payload)["events"])
+                is_event_poll = self.path.startswith(route + "/events?") and status == 200
+                events = json.loads(payload) if is_event_poll else {}
+                slow_poll = not output_ready.is_set() and bool(events.get("events"))
+                hold_final_poll = events.get("complete") and not final_poll_waiting.is_set()
                 cancel_path = route + "/cancel"
                 attempts = traffic.count(("POST", cancel_path))
                 if self.command == "GET" and self.path == route and attempts == len(closed):
@@ -743,6 +746,9 @@ class Integration(unittest.TestCase):
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
+                if hold_final_poll:
+                    final_poll_waiting.set()
+                    stop_reply.wait(.3)
                 if slow:
                     if slow_poll:
                         output_ready.set()
@@ -789,6 +795,8 @@ class Integration(unittest.TestCase):
                         self.assertTrue(cancel_started.wait(.45), "Cancellation waited behind a stalled output poll")
                         self.assertTrue(all(connection.wait(3) for connection in closed),
                                         "The CLI did not close both stalled cancellation replies")
+                        self.assertTrue(final_poll_waiting.wait(3), "The CLI did not poll the final output")
+                        process.send_signal(signal.SIGINT)
                         out, err = process.communicate(timeout=3)
                         self.assertEqual(143, process.returncode, err)
                         self.assertEqual(b"before cancellation\nduring cancellation\n", out)
