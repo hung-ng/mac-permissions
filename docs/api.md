@@ -27,6 +27,8 @@ The owner sees the command, environment, identity, claimed launcher context, and
 
 `GET /v1/requests` lists requests for the owner. `GET /v1/requests/{id}` returns one request. The owner calls `POST /v1/requests/{id}/approve` with `{"fingerprint":"the displayed fingerprint"}`. Approvals expire after ten minutes, start once, and cannot be replayed for another operation. The helper rechecks the requested executable path and hash immediately before launch. A changed target gets `tool-changed` and needs a fresh submission.
 
+Use `GET /v1/requests?limit=20` to read history in pages. The helper accepts limits from 1 to 50 and targets roughly 1 MiB per page. An individual request can exceed that target. The response includes the total `requestCount` and includes `nextBefore` when more requests are available. Pass that value as `before` on the next GET. The response echoes the applied `before` cursor. A cursor from an earlier helper instance returns the newest page.
+
 The current release is not designed to defend against a hostile process changing files or reading credentials as the same remote user. Install binaries in an owner-controlled location and approve trusted tools. Different users cannot read the private state and token files under normal Unix permissions.
 
 ## Drive a running session

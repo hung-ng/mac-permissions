@@ -414,3 +414,37 @@ class NativeConnection(unittest.TestCase):
         self.assertIn("Invalid connection profile", json.loads(result.stdout)["connectionFileStatus"])
         self.assertFalse(saved.exists())
         self.assertEqual(0o600, first.stat().st_mode & 0o777)
+
+    def test_24_native_approvals_work_when_full_history_exceeds_bridge_limit(self):
+        older_probe = self.owner.call("POST", "/v1/requests", dict(operation="probe", path=self.temp.name))
+        expected_ids = {older_probe["id"]}
+        payload_size = 225000
+        for _ in range(39):
+            request = self.owner.submit("/usr/bin/true", [], self.temp.name, {"TEST_PAYLOAD": "x" * payload_size})
+            expected_ids.add(request["id"])
+        self.assertGreater(39 * payload_size, 8 * 1024 * 1024)
+        self.assertEqual(503, self.request("GET", "/v1/requests")[0])
+        seen = set()
+        count = None
+        path = "/v1/requests?limit=50"
+        while path:
+            status, page = self.request("GET", path)
+            self.assertEqual(200, status, page.get("error"))
+            self.assertLessEqual(len(json.dumps(page).encode()), 1024 * 1024 + 1024)
+            page_ids = {item["id"] for item in page["requests"]}
+            self.assertTrue(page_ids)
+            self.assertFalse(seen & page_ids)
+            seen.update(page_ids)
+            count = page["requestCount"]
+            cursor = page.get("nextBefore")
+            path = "/v1/requests?limit=50&before=" + cursor if cursor else None
+        self.assertTrue(expected_ids <= seen)
+        self.assertEqual(len(seen), count)
+
+        check = self.check()
+        self.assertEqual(0, check.returncode, check.stderr)
+        self.assertEqual(count, json.loads(check.stdout)["requestCount"])
+        approval = subprocess.run([self.controller, "--profile", self.profile, "--approve-test-request", older_probe["id"]],
+                                  capture_output=True, text=True, timeout=25)
+        self.assertEqual(0, approval.returncode, approval.stderr)
+        self.assertEqual("succeeded", json.loads(approval.stdout)["state"])

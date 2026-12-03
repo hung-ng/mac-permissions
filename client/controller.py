@@ -37,7 +37,8 @@ def serve(endpoint, token_file, port=43188, open_browser=False):
             expected_host = "127.0.0.1:" + str(self.server.server_port)
             if self.headers.get("Host") != expected_host:
                 self.send(403, b'{"error":"Invalid Host"}'); return
-            path = urllib.parse.urlsplit(self.path).path
+            target = urllib.parse.urlsplit(self.path)
+            path = target.path
             if method == "GET" and path == "/":
                 self.send(200, html, "text/html; charset=utf-8"); return
             if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + browser_token):
@@ -48,7 +49,10 @@ def serve(endpoint, token_file, port=43188, open_browser=False):
             routes = {"/api/status": "/v1/status", "/api/requests": "/v1/requests"}
             try:
                 if method == "GET" and path in routes:
-                    result = client.call("GET", routes[path])
+                    route = routes[path]
+                    if path == "/api/requests" and target.query:
+                        route += "?" + target.query
+                    result = client.call("GET", route)
                 elif method == "POST" and path == "/api/action":
                     length = int(self.headers.get("Content-Length", "0"))
                     if length <= 0 or length > 4096 or self.headers.get("Transfer-Encoding"):

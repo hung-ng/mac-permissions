@@ -76,7 +76,7 @@ def bridge_certificate(identity_path, password):
 def authenticated_helper(state, helper_port):
     client = Client(f"http://127.0.0.1:{helper_port}", str(pathlib.Path(state) / "owner.token"))
     status = client.call("GET", "/v1/status")
-    client.call("GET", "/v1/requests")
+    client.call("GET", "/v1/requests?limit=1")
     helper = status.get("helper")
     fingerprint = helper.get("sha256") if isinstance(helper, dict) else None
     if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):

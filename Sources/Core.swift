@@ -116,6 +116,41 @@ final class Core {
         if !owner, var spec = result["spec"] as? [String: Any] { spec.removeValue(forKey: "env"); result["spec"] = spec }
         return result
     }
+    func ownerRequests(_ query: [String: String]) throws -> [String: Any] {
+        let ordered = requests.values.sorted {
+            let left = $0["created"] as! Double, right = $1["created"] as! Double
+            if left == right { return ($0["id"] as! String) > ($1["id"] as! String) }
+            return left > right
+        }
+        guard query["limit"] != nil || query["before"] != nil else {
+            return ["requests": ordered.map { view($0, owner: true) }]
+        }
+        guard let limit = Int(query["limit"] ?? "20"), (1...50).contains(limit) else {
+            try fail("Request page limit must be between 1 and 50")
+        }
+        var start = 0
+        if let before = query["before"] {
+            guard let id = UUID(uuidString: before) else { try fail("Invalid request history cursor") }
+            if let index = ordered.firstIndex(where: { $0["id"] as? String == id.uuidString.lowercased() }) {
+                start = index + 1
+            }
+        }
+        var page: [[String: Any]] = []
+        var remaining = 1024 * 1024
+        var index = start
+        while index < ordered.count, page.count < limit {
+            let request = view(ordered[index], owner: true)
+            let bytes = try jsonData(request).count + 1
+            if !page.isEmpty, bytes > remaining { break }
+            page.append(request)
+            remaining -= bytes
+            index += 1
+        }
+        var response: [String: Any] = ["requests": page, "requestCount": ordered.count]
+        if start > 0 { response["before"] = ordered[start - 1]["id"] }
+        if index < ordered.count { response["nextBefore"] = page.last?["id"] }
+        return response
+    }
     func handle(method: String, path: String, query: [String: String], body: [String: Any], role: String) throws -> [String: Any] {
         let owner = role == "owner"
         if method == "GET", path == "/v1/status" {
@@ -142,7 +177,7 @@ final class Core {
             requests[id] = request; audit("requested", id: id, fingerprint: fingerprint); return view(request, owner: owner)
         }
         if method == "GET", path == "/v1/requests", owner {
-            return ["requests": requests.values.sorted { ($0["created"] as! Double) > ($1["created"] as! Double) }.map { view($0, owner: true) }]
+            return try ownerRequests(query)
         }
         let parts = path.split(separator: "/").map(String.init)
         guard parts.count >= 3, parts[0] == "v1", parts[1] == "requests", let stored = requests[parts[2]] else { try fail("Unknown route or request") }
