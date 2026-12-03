@@ -14,6 +14,44 @@ import tty
 
 from api import APIError, Unavailable, Client, default_token
 
+RECONNECT_WINDOW = 10
+
+
+def connection_interrupted(error):
+    return isinstance(error, Unavailable) or error.status in (502, 503, 504)
+
+
+def read_existing_request(client, path, *, interrupted=None, deadline=None):
+    recover_until = None
+    last_error = None
+    while True:
+        options = {}
+        if recover_until is not None:
+            if interrupted is not None and interrupted.is_set():
+                raise last_error
+            remaining = recover_until - time.monotonic()
+            if remaining <= 0:
+                raise Unavailable("Could not reconnect to the same request.") from last_error
+            options["timeout"] = min(2, remaining)
+        try:
+            value = client.call("GET", path, **options)
+        except APIError as error:
+            if not connection_interrupted(error) or (interrupted is not None and interrupted.is_set()):
+                raise
+            last_error = error
+            if recover_until is None:
+                recover_until = time.monotonic() + RECONNECT_WINDOW
+                if deadline is not None:
+                    recover_until = min(recover_until, deadline)
+                print("Helper connection interrupted. Waiting for the same request.", file=sys.stderr)
+            remaining = recover_until - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(.2, remaining))
+        else:
+            if recover_until is not None:
+                print("Reconnected to the same request.", file=sys.stderr)
+            return value
+
 
 def read_fixture(client, path):
     request = None
@@ -58,12 +96,12 @@ def dump(value):
     print(json.dumps(value, indent=2, sort_keys=True))
 
 
-def wait_request(client, request):
+def wait_request(client, request, *, interrupted=None):
     request_id = request["id"]
     print("Waiting for owner approval of request " + request_id, file=sys.stderr)
     deadline = time.monotonic() + 610
     while True:
-        value = client.call("GET", "/v1/requests/" + request_id)
+        value = read_existing_request(client, "/v1/requests/" + request_id, interrupted=interrupted, deadline=deadline)
         state = value["state"]
         if state != "pending":
             return value
@@ -118,6 +156,7 @@ def run(client, options):
         previous[number] = signal.signal(number, cancel)
     saved_terminal = None
     input_stop = threading.Event()
+    input_interrupted = threading.Event()
 
     def resize(_signum=None, _frame=None):
         size = shutil.get_terminal_size((80, 24))
@@ -133,11 +172,14 @@ def run(client, options):
                 client.call("POST", route + "/input", dict(data=base64.b64encode(data).decode(), eof=not data))
                 if not data:
                     break
-        except (APIError, OSError):
+        except APIError as error:
+            if connection_interrupted(error):
+                input_interrupted.set()
+        except OSError:
             pass
 
     try:
-        value = wait_request(client, request)
+        value = wait_request(client, request, interrupted=interrupted)
         running = value["state"] == "running"
         if not running and value.get("pid") is None:
             raise APIError("Launch did not start: " + value["state"])
@@ -150,7 +192,7 @@ def run(client, options):
             threading.Thread(target=feed, daemon=True).start()
         cursor = 0
         while True:
-            result = client.call("GET", route + "/events?after=" + str(cursor))
+            result = read_existing_request(client, route + "/events?after=" + str(cursor), interrupted=interrupted)
             for event in result["events"]:
                 output = sys.stderr.buffer if event["stream"] == "stderr" else sys.stdout.buffer
                 output.write(base64.b64decode(event["data"])); output.flush()
@@ -162,6 +204,8 @@ def run(client, options):
                     print(result["problem"], file=sys.stderr)
                     return 74
                 return result["exitCode"]
+            if input_interrupted.is_set() and not interrupted.is_set():
+                raise APIError("Could not confirm delivery of input to the running tool.")
             time.sleep(.03)
     except BaseException:
         try:

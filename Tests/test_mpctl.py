@@ -5,10 +5,11 @@ import sys
 import threading
 import unittest
 from argparse import Namespace
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
-from mpctl import APIError, acknowledge_output, run
+from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, run
 
 
 class RunCLI(unittest.TestCase):
@@ -60,6 +61,58 @@ class RunCLI(unittest.TestCase):
         worker.assert_called_once_with(target=mock.ANY, daemon=True)
         worker.return_value.start.assert_called_once_with()
         worker.return_value.join.assert_called_once_with(timeout=1)
+
+    def test_missing_request_after_disconnect_ends_recovery_without_replay(self):
+        self.client.call.side_effect = [Unavailable("Connection reset"),
+                                        APIError("Unknown route or request", 409)]
+        with mock.patch("mpctl.time.sleep"), mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(APIError, "Unknown route or request"):
+                read_existing_request(self.client, self.route)
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.route),
+            mock.call("GET", self.route, timeout=2),
+        ])
+
+    def test_recovery_stops_at_the_approval_deadline(self):
+        now = 0
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        self.client.call.side_effect = Unavailable("Connection reset")
+        with mock.patch("mpctl.time", clock), mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(Unavailable, "Could not reconnect to the same request"):
+                read_existing_request(self.client, self.route, deadline=.4)
+        self.assertEqual(.4, now)
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.route),
+            mock.call("GET", self.route, timeout=.2),
+        ])
+
+    def test_uncertain_input_is_reported_and_not_retransmitted(self):
+        self.client.call.side_effect = [
+            {"state": "running", "pid": 1234},
+            Unavailable("Input reply lost"),
+            {"events": [], "next": 0, "complete": False},
+            {"ok": True},
+        ]
+
+        def inline_thread(*, target, daemon):
+            return SimpleNamespace(start=target)
+
+        with mock.patch("mpctl.threading.Thread", side_effect=inline_thread), \
+                mock.patch("mpctl.os.read", return_value=b"some input"), \
+                mock.patch.object(sys, "stdin", mock.Mock()), mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(APIError, "Could not confirm delivery of input"):
+                run(self.client, self.options)
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.route),
+            mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
+            mock.call("GET", self.route + "/events?after=0"),
+            mock.call("POST", self.route + "/cancel", {}),
+        ])
 
     def test_still_rejects_unlaunched_requests(self):
         for state in ("denied", "cancelled"):

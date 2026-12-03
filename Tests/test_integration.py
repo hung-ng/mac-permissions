@@ -1,6 +1,8 @@
 import base64
 import concurrent.futures
 import errno
+import http.client
+import http.server
 import json
 import os
 import pathlib
@@ -11,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -238,6 +241,92 @@ class Integration(unittest.TestCase):
         data = b"\0literal\xff" * 8192
         out, err = process.communicate(data, timeout=15)
         self.assertEqual(data, out); self.assertIn(b"separate", err); self.assertEqual(9, process.returncode)
+
+    def test_cli_resumes_the_same_request_after_lost_replies(self):
+        upstream_port = self.port
+        traffic = []
+        dropped = {}
+        lock = threading.Lock()
+        output_reply_lost = threading.Event()
+
+        class InterruptedConnection(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length else None
+                upstream = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=5)
+                try:
+                    upstream.request(self.command, self.path, body, {
+                        "Authorization": self.headers["Authorization"], "Content-Type": "application/json",
+                    })
+                    response = upstream.getresponse()
+                    status, payload = response.status, response.read()
+                finally:
+                    upstream.close()
+                with lock:
+                    traffic.append((self.command, self.path))
+                    request_path, _, cursor = self.path.partition("/events?after=")
+                    if self.command == "GET" and request_path.startswith("/v1/requests/"):
+                        if not cursor and "approval" not in dropped:
+                            dropped["approval"] = self.path
+                            status, payload = 503, b'{"error":"Test connection interruption"}'
+                        if cursor and int(cursor) > 0 and "output" not in dropped:
+                            dropped["output"] = self.path
+                            output_reply_lost.set()
+                            self.close_connection = True
+                            return
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = relay
+
+        release = pathlib.Path(self.temp.name) / "finish-after-lost-output-reply"
+        script = (
+            "import os, sys, time\n"
+            "print('first', flush=True)\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not os.path.exists(sys.argv[1]):\n"
+            "    if time.monotonic() > deadline: sys.exit(10)\n"
+            "    time.sleep(.01)\n"
+            "print('second', flush=True)\n"
+            "sys.exit(9)\n"
+        )
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), InterruptedConnection) as relay:
+            relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            relay_thread.start()
+            try:
+                command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                           "--token-file", self.state / "launcher.token", "run", "--no-tty", "--cwd", self.temp.name,
+                           "--", "/usr/bin/python3", "-c", script, release]
+                with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    try:
+                        def pending():
+                            requests = self.owner.call("GET", "/v1/requests")["requests"]
+                            return next((item for item in requests if item["spec"].get("args", [])[-1:] == [str(release)]), None)
+
+                        self.approve(eventually(pending))
+                        self.assertTrue(output_reply_lost.wait(8), "The CLI did not poll after receiving the first batch")
+                        release.touch()
+                        out, err = process.communicate(timeout=12)
+                        self.assertEqual(b"first\nsecond\n", out, err)
+                        self.assertEqual(9, process.returncode, err)
+                        self.assertEqual(2, err.count(b"Reconnected to the same request."))
+                    finally:
+                        release.touch()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
+            finally:
+                relay.shutdown()
+                relay_thread.join(timeout=3)
+        self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+        self.assertGreaterEqual(traffic.count(("GET", dropped["approval"])), 2)
+        self.assertGreaterEqual(traffic.count(("GET", dropped["output"])), 2)
+        self.assertFalse(any(method == "POST" and path.endswith("/cancel") for method, path in traffic))
 
     def test_09_loopback_http_auth_and_browser_boundary(self):
         for headers, expected in [({},401), ({"Authorization":"Bearer " + self.owner.token,"Origin":"https://attacker.invalid"},403),
