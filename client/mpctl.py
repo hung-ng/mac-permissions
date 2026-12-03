@@ -80,7 +80,7 @@ def has_request_id(request):
     return isinstance(request_id, str) and bool(request_id)
 
 
-def bounded_request_lookup(lookup, timeout_message, *, request_timeout=2, report_reconnect=True):
+def bounded_request(request, timeout_message, *, request_timeout, retry_reads=False, report_reconnect=True):
     deadline = time.monotonic() + RECONNECT_WINDOW
     stopped = threading.Event()
     outcome = queue.SimpleQueue()
@@ -89,19 +89,22 @@ def bounded_request_lookup(lookup, timeout_message, *, request_timeout=2, report
         remaining = deadline - time.monotonic()
         if stopped.is_set() or remaining <= 0:
             raise Unavailable(timeout_message)
-        return lookup(timeout=min(request_timeout, remaining))
+        return request(timeout=min(request_timeout, remaining))
 
-    def find_request():
+    def receive_reply():
         try:
-            request = retry_session_operation(attempt, interrupted=stopped, deadline=deadline,
-                                              report_reconnect=report_reconnect)
+            if retry_reads:
+                value = retry_session_operation(attempt, interrupted=stopped, deadline=deadline,
+                                                report_reconnect=report_reconnect)
+            else:
+                value = attempt()
         except Exception as failure:
             outcome.put(failure)
         else:
-            outcome.put(request)
+            outcome.put(value)
 
-    # Socket timeouts alone allow a response that arrives slowly to keep the lookup open.
-    threading.Thread(target=find_request, daemon=True).start()
+    # A reply that arrives in small chunks can outlast the socket timeout.
+    threading.Thread(target=receive_reply, daemon=True).start()
     try:
         result = outcome.get(timeout=max(0, deadline - time.monotonic()))
     except queue.Empty:
@@ -111,6 +114,11 @@ def bounded_request_lookup(lookup, timeout_message, *, request_timeout=2, report
     if isinstance(result, Exception):
         raise result
     return result
+
+
+def bounded_request_lookup(lookup, timeout_message, *, request_timeout=2, report_reconnect=True):
+    return bounded_request(lookup, timeout_message, request_timeout=request_timeout,
+                           retry_reads=True, report_reconnect=report_reconnect)
 
 
 def recover_submission(client, submission_id):
@@ -158,7 +166,8 @@ def perform_request_action(client, request_id, action):
         return value.get("id") == request_id and value.get("fingerprint") == fingerprint
 
     try:
-        response = client.call("POST", route + "/" + action, body)
+        response = bounded_request(lambda **options: client.call("POST", route + "/" + action, body, **options),
+                                   "Timed out waiting for the action reply.", request_timeout=RECONNECT_WINDOW)
         if returns_acknowledgement:
             confirmed = response.get("ok") is True
         else:

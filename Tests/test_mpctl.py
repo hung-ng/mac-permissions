@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
-from mpctl import (APIError, Unavailable, acknowledge_output, perform_request_action, read_existing_request,
+from mpctl import (APIError, Unavailable, acknowledge_output, bounded_request, perform_request_action, read_existing_request,
                    recover_submission, run, send_input, submit_fixture_read)
 
 
@@ -38,7 +38,7 @@ class RequestActions(unittest.TestCase):
         self.assertEqual({"ok": True}, perform_request_action(self.client, self.request_id, "deny"))
         self.assertEqual([
             mock.call("GET", self.route, timeout=mock.ANY),
-            mock.call("POST", self.route + "/deny", {"fingerprint": self.request["fingerprint"]}),
+            mock.call("POST", self.route + "/deny", {"fingerprint": self.request["fingerprint"]}, timeout=mock.ANY),
             mock.call("GET", self.route, timeout=2),
         ], self.client.call.call_args_list)
 
@@ -56,10 +56,18 @@ class RequestActions(unittest.TestCase):
             perform_request_action(self.client, self.request_id, "cancel")
         self.assertEqual([
             mock.call("GET", self.route, timeout=mock.ANY),
-            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("POST", self.route + "/cancel", {}, timeout=mock.ANY),
             mock.call("GET", self.route, timeout=mock.ANY),
-            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("POST", self.route + "/cancel", {}, timeout=mock.ANY),
         ], self.client.call.call_args_list)
+
+    def test_expired_action_worker_does_not_start_a_request(self):
+        request = mock.Mock()
+        with mock.patch("mpctl.RECONNECT_WINDOW", .05), mock.patch("mpctl.threading.Thread") as worker:
+            with self.assertRaisesRegex(Unavailable, "Timed out waiting for the action reply"):
+                bounded_request(request, "Timed out waiting for the action reply.", request_timeout=2)
+        worker.call_args.kwargs["target"]()
+        request.assert_not_called()
 
     def test_initial_read_deadline_prevents_an_unverified_action(self):
         release = threading.Event()
