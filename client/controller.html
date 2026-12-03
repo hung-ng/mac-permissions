@@ -18,8 +18,8 @@
 let key=location.hash.slice(1);if(!window.nativeController)history.replaceState(null,'',location.pathname);
 let connected = false;
 let refreshing;
-let actionFailure;
 const pendingActions = new Set();
+const actionFailures = new Map();
 const recordedActionStates = {
     approve: ['running', 'succeeded', 'failed', 'blocked'],
     deny: ['denied'],
@@ -37,14 +37,14 @@ async function performAction(button, path, body) {
     pendingActions.add(actionKey);
     updateActionControls();
     try {
-        if (actionFailure?.key === actionKey) actionFailure = undefined;
+        actionFailures.delete(actionKey);
         try {
             await api(path, body);
             if (path === 'probe') historyCursor = null;
         } catch (error) {
-            actionFailure = {key: actionKey, request: path === 'action' ? body : undefined, message: error.message};
+            actionFailures.set(actionKey, {request: path === 'action' ? body : undefined, message: error.message});
         }
-        await refresh();
+        await refresh(false, actionKey);
     } finally {
         pendingActions.delete(actionKey);
         updateActionControls();
@@ -75,24 +75,24 @@ function updateConnection(available) {
     if ($('#connection').textContent !== label) $('#connection').textContent = label;
     updateActionControls();
 }
-function recordedAction(requests) {
-    const request = actionFailure?.request;
-    return request && requests.find(item => item.id === request.id && item.fingerprint === request.fingerprint &&
-        recordedActionStates[request.action]?.includes(item.state));
+function isActionRecorded(item) {
+    const request = actionFailures.get(item.id)?.request;
+    return request && item.id === request.id && item.fingerprint === request.fingerprint &&
+        recordedActionStates[request.action]?.includes(item.state);
 }
 function updateActionControls() {
     for (const button of document.querySelectorAll('button[data-action-key]')) {
         button.disabled = !connected || pendingActions.has(button.dataset.actionKey);
     }
 }
-async function refresh(automatic = false) {
+async function refresh(automatic = false, actionKey) {
     if (automatic && (refreshing || pendingActions.size)) return;
     while (refreshing) await refreshing;
-    refreshing = updateSnapshot(automatic);
+    refreshing = updateSnapshot(automatic, actionKey);
     try { await refreshing; }
     finally { refreshing = undefined; }
 }
-async function updateSnapshot(automatic) {
+async function updateSnapshot(automatic, actionKey) {
     const before = historyCursor;
     try{
         let status, page;
@@ -114,24 +114,31 @@ async function updateSnapshot(automatic) {
         let app=status.permissions.appManagement;
         $('#app-management').textContent=typeof app==='object'?app.lastOperation.explanation:'Unverified. A successful read or tool launch does not prove permission to update or delete another app.';
         const appliedCursor = page.before ?? null;
-        const recorded = recordedAction(page.requests);
-        if (!automatic || !connected || before !== appliedCursor || !(pendingActions.size || $('article details[open], article :focus'))) {
-            $('#requests').replaceChildren(...page.requests.map(render));
-            if(!page.requests.length)$('#requests').append(el('p','No requests yet. Start a tool with mpctl run, or request a live probe.'));
+        const requests = $('#requests');
+        const recorded = new Set(page.requests.filter(isActionRecorded).map(item => item.id));
+        const reviewing = pendingActions.size || $('article details[open], article :focus');
+        const preserveRows = connected && before === appliedCursor &&
+            (actionKey ? actionKey !== 'probe' : automatic && reviewing);
+        if (!preserveRows) {
+            requests.replaceChildren(...page.requests.map(render));
+            if(!page.requests.length)requests.append(el('p','No requests yet. Start a tool with mpctl run, or request a live probe.'));
             historyCursor = appliedCursor;
             nextHistoryCursor = page.nextBefore ?? null;
             $('#request-history').hidden = !historyCursor && !nextHistoryCursor;
             $('#newest-requests').hidden = !historyCursor;
             $('#older-requests').hidden = !nextHistoryCursor;
-            if (recorded) actionFailure = undefined;
-        } else if (recorded) {
-            const row = Array.from($('#requests').children).find(node => node.dataset.requestId === recorded.id);
-            if (row) {
-                row.replaceWith(render(recorded));
-                actionFailure = undefined;
+            for (const id of recorded) actionFailures.delete(id);
+        } else {
+            for (const row of Array.from(requests.children)) {
+                const id = row.dataset.requestId;
+                if (!id || (id !== actionKey && !recorded.has(id))) continue;
+                const request = page.requests.find(item => item.id === id);
+                if (request) row.replaceWith(render(request));
+                else row.remove();
+                if (recorded.has(id)) actionFailures.delete(id);
             }
         }
-        const message = actionFailure?.message ?? '';
+        const message = Array.from(actionFailures.values()).at(-1)?.message ?? '';
         const error = $('#error');
         if (error.textContent !== message) error.textContent = message;
         updateConnection(true);
@@ -142,7 +149,7 @@ async function updateSnapshot(automatic) {
     }
 }
 $('#probe').onclick=()=>performAction($('#probe'),'probe',{});
-$('#refresh').onclick=()=>{actionFailure=undefined;refresh()};
+$('#refresh').onclick=()=>refresh();
 $('#newest-requests').onclick=()=>{historyCursor=null;refresh()};
 $('#older-requests').onclick=()=>{if(nextHistoryCursor){historyCursor=nextHistoryCursor;refresh()}};
 $('#connect').onclick=()=>{key=$('#key').value.trim();$('#key').value='';refresh()};

@@ -226,8 +226,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
                 historyCursor = page.before ?? null;
                 await refresh();
                 const button = document.querySelector(`button.primary[data-action-key="${id}"]`);
-                if (!button || button.disabled) throw Error('The probe approval control is unavailable');
-                await performAction(button, 'action', {id: request.id, fingerprint: request.fingerprint, action: 'approve'});
+                if (button?.disabled !== false || typeof button.onclick !== 'function') {
+                    throw Error('The probe approval control is unavailable');
+                }
+                await button.onclick();
                 const error = document.querySelector('#error').textContent;
                 if (error) throw Error(error);
                 return true;
