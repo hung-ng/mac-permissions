@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import pathlib
+import select
 import shutil
 import signal
 import socket
@@ -118,6 +119,8 @@ class Integration(unittest.TestCase):
                    "--token-file", self.state / "owner.token"]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.log, text=True) as browser:
             try:
+                ready, _, _ = select.select([browser.stdout], [], [], 5)
+                self.assertTrue(ready, "Browser controller did not report its listening address")
                 line = browser.stdout.readline()
                 origin, key = line.removeprefix("Controller: ").strip().split("/#")
                 request = urllib.request.Request(origin + "/api/requests" + route,
