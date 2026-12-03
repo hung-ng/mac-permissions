@@ -37,6 +37,20 @@ def eventually(predicate, timeout=10):
     raise AssertionError("Timed out waiting for expected state")
 
 
+def forward_to_helper(handler, port):
+    length = int(handler.headers.get("Content-Length", "0"))
+    body = handler.rfile.read(length) if length else None
+    upstream = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        upstream.request(handler.command, handler.path, body, {
+            "Authorization": handler.headers["Authorization"], "Content-Type": "application/json",
+        })
+        response = upstream.getresponse()
+        return body, response.status, response.read()
+    finally:
+        upstream.close()
+
+
 class Integration(unittest.TestCase):
     expect_submission_lookup = True
 
@@ -329,17 +343,7 @@ class Integration(unittest.TestCase):
                 pass
 
             def relay(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length) if length else None
-                upstream = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=5)
-                try:
-                    upstream.request(self.command, self.path, body, {
-                        "Authorization": self.headers["Authorization"], "Content-Type": "application/json",
-                    })
-                    response = upstream.getresponse()
-                    status, payload = response.status, response.read()
-                finally:
-                    upstream.close()
+                body, status, payload = forward_to_helper(self, upstream_port)
                 with lock:
                     traffic.append((self.command, self.path))
                     if self.command == "POST" and self.path == "/v1/requests" and status == 200:
@@ -443,6 +447,70 @@ class Integration(unittest.TestCase):
             self.assertEqual({0, 1}, input_frames.keys())
             for frames in input_frames.values():
                 self.assertEqual([frames[0], frames[0]], frames)
+
+    def test_cli_cancels_an_accepted_launch_before_receiving_its_id(self):
+        upstream_port = self.port
+        for phase, number in (("submission", signal.SIGINT), ("lookup", signal.SIGTERM)):
+            with self.subTest(phase=phase):
+                traffic = []
+                accepted = {}
+                waiting = threading.Event()
+                release = threading.Event()
+
+                class HoldLaunchReply(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def relay(self):
+                        _, status, payload = forward_to_helper(self, upstream_port)
+                        traffic.append((self.command, self.path))
+                        if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                            accepted.update(json.loads(payload))
+                            if phase == "submission":
+                                waiting.set()
+                                release.wait(16)
+                            self.close_connection = True
+                            return
+                        if phase == "lookup" and self.command == "GET" and self.path.startswith("/v1/requests?submissionID="):
+                            waiting.set()
+                            release.wait(8)
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+                    do_GET = do_POST = relay
+
+                with http.server.ThreadingHTTPServer(("127.0.0.1", 0), HoldLaunchReply) as relay:
+                    relay_thread = threading.Thread(target=relay.serve_forever, daemon=True)
+                    relay_thread.start()
+                    try:
+                        command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                                   "--token-file", self.state / "launcher.token", "run", "--no-tty", "--", "/usr/bin/true"]
+                        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                            try:
+                                self.assertTrue(waiting.wait(6), "The relay did not hold the requested reply")
+                                process.send_signal(number)
+                                if phase == "lookup":
+                                    release.set()
+                                out, err = process.communicate(timeout=12)
+                                self.assertEqual(128 + number, process.returncode, err)
+                                self.assertEqual(b"", out)
+                            finally:
+                                release.set()
+                                if process.poll() is None:
+                                    process.kill()
+                                    process.wait(5)
+                    finally:
+                        relay.shutdown()
+                        relay_thread.join(timeout=3)
+                route = "/v1/requests/" + accepted["id"]
+                cancelled = self.owner.call("GET", route)
+                self.assertEqual("cancelled", cancelled["state"])
+                self.assertNotIn("pid", cancelled)
+                self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                self.assertEqual(1, traffic.count(("POST", route + "/cancel")))
+                self.assertIn(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]), traffic)
 
     def test_09_loopback_http_auth_and_browser_boundary(self):
         for headers, expected in [({},401), ({"Authorization":"Bearer " + self.owner.token,"Origin":"https://attacker.invalid"},403),

@@ -1,6 +1,7 @@
 import base64
 import io
 import pathlib
+import signal
 import sys
 import threading
 import unittest
@@ -96,6 +97,30 @@ class RunCLI(unittest.TestCase):
                 run(self.client, self.options)
         self.client.submit.assert_called_once()
         self.client.call.assert_called_once_with("GET", self.submission_lookup, timeout=2)
+
+    def test_interrupt_during_submission_cancels_the_recovered_request(self):
+        previous = signal.getsignal(signal.SIGINT)
+
+        def interrupt_submit(*args, **options):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            self.fail("The interrupt did not stop waiting for the launch reply")
+
+        self.client.submit.side_effect = interrupt_submit
+        self.client.call.side_effect = [
+            {"id": "test-request", "submissionID": self.submission_id},
+            {"ok": True},
+            {"state": "cancelled"},
+        ]
+        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(130, run(self.client, self.options))
+        self.assertEqual(previous, signal.getsignal(signal.SIGINT))
+        self.client.submit.assert_called_once()
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("GET", self.route),
+        ])
 
     def test_submission_lookup_deadline_bounds_a_slow_response(self):
         release = threading.Event()

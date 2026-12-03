@@ -19,6 +19,10 @@ from api import APIError, InvalidResponse, Unavailable, Client, default_token
 RECONNECT_WINDOW = 10
 
 
+class SubmissionInterrupted(Exception):
+    pass
+
+
 def connection_interrupted(error):
     return isinstance(error, Unavailable) or error.status in (502, 503, 504)
 
@@ -220,35 +224,38 @@ def run(client, options):
                  context=dict(launcherPID=os.getpid(), launcherPPID=os.getppid()))
     if options.failure_json:
         extra["failure"] = json.loads(pathlib.Path(options.failure_json).read_text())
-    try:
-        request = client.submit(os.path.abspath(executable), command[1:], os.path.abspath(options.cwd), dict(os.environ), terminal, **extra)
-        if not isinstance(request.get("id"), str):
-            raise InvalidResponse("The helper did not return a request ID.")
-    except APIError as error:
-        if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
-            raise
-        print("Launch reply unavailable. Looking up submission " + submission_id, file=sys.stderr)
-        try:
-            request = recover_submission(client, submission_id)
-        except APIError as lookup_error:
-            raise Unavailable(f"Could not confirm launch submission {submission_id}: {lookup_error}") from lookup_error
-    request_id = request["id"]
-    route = "/v1/requests/" + request_id
+
+    route = None
+    submitting = False
+    cancel_sent = False
+    cancel_signal = 0
     interrupted = threading.Event()
     previous = {}
-
-    def cancel(signum, _frame):
-        interrupted.set()
-        try:
-            client.call("POST", route + "/cancel", {})
-        except APIError:
-            pass
-
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        previous[number] = signal.signal(number, cancel)
     saved_terminal = None
     input_stop = threading.Event()
     input_interrupted = threading.Event()
+
+    def cancel_request():
+        nonlocal cancel_sent
+        if route is None or cancel_sent:
+            return cancel_sent
+        cancel_sent = True
+        try:
+            client.call("POST", route + "/cancel", {})
+        except APIError:
+            cancel_sent = False
+        return cancel_sent
+
+    def cancel(signum, _frame):
+        nonlocal cancel_signal
+        first_signal = not interrupted.is_set()
+        if first_signal:
+            cancel_signal = signum
+        interrupted.set()
+        if route is not None:
+            cancel_request()
+        elif submitting and first_signal:
+            raise SubmissionInterrupted()
 
     def resize(_signum=None, _frame=None):
         size = shutil.get_terminal_size((80, 24))
@@ -276,9 +283,42 @@ def run(client, options):
             pass
 
     try:
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, cancel)
+        request = None
+        try:
+            try:
+                submitting = True
+                if interrupted.is_set():
+                    return 128 + cancel_signal
+                candidate = client.submit(os.path.abspath(executable), command[1:], os.path.abspath(options.cwd),
+                                          dict(os.environ), terminal, **extra)
+                if not isinstance(candidate.get("id"), str):
+                    raise InvalidResponse("The helper did not return a request ID.")
+                request = candidate
+            finally:
+                submitting = False
+        except SubmissionInterrupted:
+            submitting = False
+        except APIError as error:
+            if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+                raise
+        if request is None:
+            reason = "Launch interrupted." if interrupted.is_set() else "Launch reply unavailable."
+            print(f"{reason} Looking up submission {submission_id}", file=sys.stderr)
+            try:
+                request = recover_submission(client, submission_id)
+            except APIError as lookup_error:
+                action = "cancellation of" if interrupted.is_set() else "launch"
+                raise Unavailable(f"Could not confirm {action} submission {submission_id}: {lookup_error}") from lookup_error
+        route = "/v1/requests/" + request["id"]
+        if interrupted.is_set() and not cancel_request():
+            raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
         value = wait_request(client, request, interrupted=interrupted)
         running = value["state"] == "running"
         if not running and value.get("pid") is None:
+            if interrupted.is_set() and value["state"] == "cancelled":
+                return 128 + cancel_signal
             raise APIError("Launch did not start: " + value["state"])
         if running:
             if terminal and sys.stdin.isatty():
@@ -305,10 +345,7 @@ def run(client, options):
                 raise APIError("Could not confirm delivery of input to the running tool.")
             time.sleep(.03)
     except BaseException:
-        try:
-            client.call("POST", route + "/cancel", {})
-        except APIError:
-            pass
+        cancel_request()
         raise
     finally:
         input_stop.set()
