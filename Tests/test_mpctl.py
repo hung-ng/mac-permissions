@@ -231,7 +231,32 @@ class RunCLI(unittest.TestCase):
         self.client.submit.assert_called_once()
         self.assertEqual(self.client.call.call_args_list, [
             mock.call("GET", self.submission_lookup, timeout=2),
-            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
+        ])
+
+    def test_confirmed_early_cancellation_after_both_replies_are_lost(self):
+        def interrupt_submit(*args, **options):
+            options["before_send"]()
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+        self.client.submit.side_effect = interrupt_submit
+        cancelled = {"id": "test-request", "state": "cancelled"}
+        self.client.call.side_effect = [
+            {"id": "test-request", "submissionID": self.submission_id, "state": "pending"},
+            Unavailable("First cancellation reply lost"),
+            Unavailable("Second cancellation reply lost"),
+            cancelled,
+            cancelled,
+        ]
+        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(130, run(self.client, self.options))
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
         ])
 
@@ -307,8 +332,8 @@ class RunCLI(unittest.TestCase):
         self.client.submit.assert_called_once()
         self.assertEqual(self.client.call.call_args_list, [
             mock.call("GET", self.submission_lookup, timeout=2),
-            mock.call("POST", self.route + "/cancel", {}),
-            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
+            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=1", timeout=1),
@@ -329,9 +354,11 @@ class RunCLI(unittest.TestCase):
                 return {"ok": True}
             self.assertEqual(self.route + "/events?after=0", path)
             polls += 1
-            self.assertLessEqual(polls, 2)
-            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            self.assertLessEqual(polls, 3)
             if cancellations < 3:
+                before = cancellations
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                self.assertEqual(before, cancellations)
                 return {"events": [], "next": 0, "complete": False}
             return {"events": [], "next": 0, "complete": True, "exitCode": 143}
 
@@ -341,7 +368,7 @@ class RunCLI(unittest.TestCase):
                 mock.patch.object(sys, "stderr", io.StringIO()):
             self.assertEqual(143, run(self.client, self.options))
         self.assertEqual(3, cancellations)
-        self.assertEqual(2, polls)
+        self.assertEqual(3, polls)
 
     def test_submission_lookup_deadline_bounds_a_slow_response(self):
         release = threading.Event()
@@ -481,7 +508,7 @@ class RunCLI(unittest.TestCase):
             mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False},
                       abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
-            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
         ])
 
     def test_uncertain_input_still_drains_all_output_after_exit(self):
@@ -552,5 +579,5 @@ class RunCLI(unittest.TestCase):
                         run(self.client, self.options)
                 self.assertEqual(self.client.call.call_args_list, [
                     mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
-                    mock.call("POST", self.route + "/cancel", {}),
+                    mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
                 ])
