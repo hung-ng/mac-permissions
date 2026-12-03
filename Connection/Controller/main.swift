@@ -100,19 +100,20 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         let finish: (Result<[String: Any], Error>) -> Void = { result in
             DispatchQueue.main.async { switch result { case .success(let data): replyHandler(data, nil); case .failure(let error): replyHandler(nil, String(describing: error)) } }
         }
-        if path == "status" {
+        if path == "snapshot" {
             client.check { [weak self] result in
                 DispatchQueue.main.async {
                     guard let self, self.client === client else { finish(.failure(ConnectionFailure.message("Connection file changed. Verify the new mini first."))); return }
                     switch result {
                     case .failure(let error): self.connected = false; finish(.failure(error))
-                    case .success(let data): self.connected = true; finish(.success(data["helper"] as! [String: Any]))
+                    case .success(let check):
+                        self.connected = true
+                        finish(.success(["status": check.status, "requests": check.requests]))
                     }
                 }
             }; return
         }
         guard connected else { replyHandler(nil, "Verify the mini connection before using actions"); return }
-        if path == "requests", value["body"] == nil { client.call("GET", "/v1/requests", completion: finish); return }
         if path == "probe" {
             client.call("GET", "/v1/status") { result in
                 switch result {
@@ -138,7 +139,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
     func smoke() {
         if let id = option("--approve-test-request") {
             guard UUID(uuidString: id) != nil else { exit(1) }
-            web.callAsyncJavaScript("const r=(await api('requests')).requests.find(r=>r.id===id);if(!r||r.spec.operation!=='probe')throw Error('Only a harmless test probe can be approved in smoke mode');await api('action',{id:r.id,fingerprint:r.fingerprint,action:'approve'});await refresh();return true;", arguments: ["id": id.lowercased()], in: nil, in: .page) { [self] result in
+            web.callAsyncJavaScript("const r=(await api('snapshot')).requests.find(r=>r.id===id);if(!r||r.spec.operation!=='probe')throw Error('Only a harmless test probe can be approved in smoke mode');await api('action',{id:r.id,fingerprint:r.fingerprint,action:'approve'});await refresh();return true;", arguments: ["id": id.lowercased()], in: nil, in: .page) { [self] result in
                 if case .failure(let error) = result { fputs("Native UI approval failed: \(error)\n", stderr); exit(1) }
                 snapshotSmoke()
             }; return
@@ -176,32 +177,26 @@ func headlessSelfTest(profilePath: String, probeOverride: String?) -> Never {
             switch checkResult {
             case .failure(let error): failure(error)
             case .success(let check):
-                client.call("GET", "/v1/status") { statusResult in
-                    switch statusResult {
+                guard let path = probeOverride ?? (check.status["suggestedProbePath"] as? String) else {
+                    failure(ConnectionFailure.message("The mini did not provide a harmless probe path")); return
+                }
+                client.call("POST", "/v1/requests", body: ["operation": "probe", "path": path]) { requestResult in
+                    switch requestResult {
                     case .failure(let error): failure(error)
-                    case .success(let status):
-                        guard let path = probeOverride ?? (status["suggestedProbePath"] as? String) else {
-                            failure(ConnectionFailure.message("The mini did not provide a harmless probe path")); return
+                    case .success(let request):
+                        guard let id = request["id"] as? String, let fingerprint = request["fingerprint"] as? String else {
+                            failure(ConnectionFailure.message("The mini returned an invalid probe request")); return
                         }
-                        client.call("POST", "/v1/requests", body: ["operation": "probe", "path": path]) { requestResult in
-                            switch requestResult {
+                        client.call("POST", "/v1/requests/\(id)/approve", body: ["fingerprint": fingerprint]) { approvalResult in
+                            switch approvalResult {
                             case .failure(let error): failure(error)
-                            case .success(let request):
-                                guard let id = request["id"] as? String, let fingerprint = request["fingerprint"] as? String else {
-                                    failure(ConnectionFailure.message("The mini returned an invalid probe request")); return
-                                }
-                                client.call("POST", "/v1/requests/\(id)/approve", body: ["fingerprint": fingerprint]) { approvalResult in
-                                    switch approvalResult {
-                                    case .failure(let error): failure(error)
-                                    case .success(let approval):
-                                        let operation = approval["result"] as? [String: Any] ?? [:]
-                                        let errno = (operation["errno"] as? NSNumber)?.intValue ?? -1
-                                        let success = approval["state"] as? String == "succeeded" && errno == 0
-                                        finish(["connected": true, "check": check, "request": approval,
-                                                "operation": "open-readonly-no-content", "errno": errno,
-                                                "result": success ? "succeeded" : "failed"], success: success)
-                                    }
-                                }
+                            case .success(let approval):
+                                let operation = approval["result"] as? [String: Any] ?? [:]
+                                let errno = (operation["errno"] as? NSNumber)?.intValue ?? -1
+                                let success = approval["state"] as? String == "succeeded" && errno == 0
+                                finish(["connected": true, "check": check.summary, "request": approval,
+                                        "operation": "open-readonly-no-content", "errno": errno,
+                                        "result": success ? "succeeded" : "failed"], success: success)
                             }
                         }
                     }
@@ -242,21 +237,14 @@ func headlessApprove(profilePath: String, requestID: String) -> Never {
         client.check { checkResult in
             switch checkResult {
             case .failure(let error): finish(.failure(error))
-            case .success:
-                client.call("GET", "/v1/requests") { result in
-                    switch result {
-                    case .failure(let error): finish(.failure(error))
-                    case .success(let value):
-                        guard let requests = value["requests"] as? [[String: Any]],
-                              let request = requests.first(where: { ($0["id"] as? String) == uuid.uuidString.lowercased() }),
-                              request["state"] as? String == "pending",
-                              let spec = request["spec"] as? [String: Any], spec["operation"] as? String == "probe",
-                              let fingerprint = request["fingerprint"] as? String else {
-                            finish(.failure(ConnectionFailure.message("Only a pending harmless probe can be approved by this test command"))); return
-                        }
-                        client.call("POST", "/v1/requests/\(uuid.uuidString.lowercased())/approve", body: ["fingerprint": fingerprint], completion: finish)
-                    }
+            case .success(let check):
+                guard let request = check.requests.first(where: { ($0["id"] as? String) == uuid.uuidString.lowercased() }),
+                      request["state"] as? String == "pending",
+                      let spec = request["spec"] as? [String: Any], spec["operation"] as? String == "probe",
+                      let fingerprint = request["fingerprint"] as? String else {
+                    finish(.failure(ConnectionFailure.message("Only a pending harmless probe can be approved by this test command"))); return
                 }
+                client.call("POST", "/v1/requests/\(uuid.uuidString.lowercased())/approve", body: ["fingerprint": fingerprint], completion: finish)
             }
         }
         guard group.wait(timeout: .now() + 25) == .success else {
@@ -280,7 +268,7 @@ if args.contains("--check") {
         var code: Int32 = 1
         client.check { result in
             switch result {
-            case .success(let data): if let bytes = try? encodedJSON(data) { print(String(decoding: bytes, as: UTF8.self)); code = 0 }
+            case .success(let check): if let bytes = try? encodedJSON(check.summary) { print(String(decoding: bytes, as: UTF8.self)); code = 0 }
             case .failure(let error): fputs("\(error)\n", stderr)
             }; group.signal()
         }
