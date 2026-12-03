@@ -14,8 +14,8 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
-from mpctl import (APIError, RequestSubmission, Unavailable, acknowledge_output, bounded_request, perform_request_action,
-                   read_existing_request, read_fixture, recover_submission, run, send_input, submit_fixture_read)
+from mpctl import (APIError, PathRequest, Unavailable, acknowledge_output, bounded_request, perform_request_action,
+                   probe, read_existing_request, read_fixture, recover_submission, run, send_input)
 
 
 class RequestActions(unittest.TestCase):
@@ -206,11 +206,10 @@ class RunCLI(unittest.TestCase):
         self.client.call.side_effect = [{"id": ""}, accepted]
         with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
                 mock.patch.object(sys, "stderr", io.StringIO()):
-            submission = RequestSubmission(threading.Event())
-            self.assertEqual(accepted, submit_fixture_read(self.client, "/fixture/probe.txt", submission))
+            self.assertEqual(accepted, PathRequest(self.client, "read-fixture", "/fixture/probe.txt").submit())
         self.assertEqual([
             mock.call("POST", "/v1/requests", {"operation": "read-fixture", "path": "/fixture/probe.txt",
-                                               "submissionID": self.submission_id}, before_transmit=submission.begin,
+                                               "submissionID": self.submission_id}, before_transmit=mock.ANY,
                       abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
         ], self.client.call.call_args_list)
@@ -327,6 +326,16 @@ class RunCLI(unittest.TestCase):
         self.client.call.return_value = {"id": "", "submissionID": self.submission_id}
         with self.assertRaisesRegex(APIError, "did not return the matching submission"):
             recover_submission(self.client, self.submission_id)
+
+    def test_probe_wait_failure_cancels_the_known_request(self):
+        self.client.call.side_effect = [{"id": "test-request", "state": "pending"}, {"ok": True}]
+        failure = Unavailable("Approval poll timed out")
+        with mock.patch("mpctl.wait_request", side_effect=failure):
+            with self.assertRaises(Unavailable) as raised:
+                probe(self.client, "/fixture", fixture_read=False, wait=True)
+        self.assertIs(failure, raised.exception)
+        self.assertEqual([("POST", "/v1/requests"), ("POST", self.route + "/cancel")],
+                         [entry.args[:2] for entry in self.client.call.call_args_list])
 
     def test_interrupt_during_submission_cancels_the_recovered_request(self):
         previous = signal.getsignal(signal.SIGINT)

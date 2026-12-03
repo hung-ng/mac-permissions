@@ -80,4 +80,6 @@ If an input reply stalls or the connection drops, `mpctl run` gives recovery up 
 
 `mpctl read-fixture` waits up to ten seconds for its initial reply. If the reply is lost or stalls, the CLI looks up the submission ID for up to ten more seconds. It waits for the original approval when the helper confirms the request. If the helper can't confirm the submission, the CLI reports an error. While waiting for an approved read, the CLI uses ten-second polling deadlines and reconnects to the same request. When a known request disappears after a helper restart, the CLI submits the read for fresh approval. An interruption before dispatch stops the submission. After dispatch, the CLI cancels the same request and looks up the submission ID if it still needs the request ID.
 
+`mpctl probe` and `mpctl probe --fixture-read` use the same submission deadline, lookup, and interruption handling. With `--wait`, the CLI prints the completed approval result as JSON and cancels the original request if interrupted while waiting.
+
 The audit file records request IDs, fingerprints, timestamps, and decisions. It excludes arguments, environment values, input, output, and credentials. The local browser uses a separate session key, same-origin checks, a loopback Host check, and no CORS access. Request text renders with `textContent`.

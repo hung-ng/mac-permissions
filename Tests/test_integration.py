@@ -776,10 +776,12 @@ class Integration(unittest.TestCase):
         marker.write_bytes(b"pending read")
         launch = ("run", "--no-tty", "--", "/usr/bin/true")
         read = ("read-fixture", marker)
-        phases = [(read, "approval", signal.SIGHUP)]
+        probe = ("probe", folder, "--wait")
+        phases = [(read, "approval", signal.SIGHUP), (probe, "approval", signal.SIGHUP)]
         if self.expect_submission_lookup:
             phases.extend([(launch, "submission", signal.SIGINT), (launch, "lookup", signal.SIGTERM),
-                           (read, "submission", signal.SIGINT), (read, "lookup", signal.SIGTERM)])
+                           (read, "submission", signal.SIGINT), (read, "lookup", signal.SIGTERM),
+                           (probe, "submission", signal.SIGINT), (probe, "lookup", signal.SIGTERM)])
         for arguments, phase, number in phases:
             with self.subTest(action=arguments[0], phase=phase):
                 traffic = []
@@ -855,7 +857,36 @@ class Integration(unittest.TestCase):
                 self.assertEqual(2 if phase == "approval" else 1, traffic.count(("POST", route + "/cancel")))
                 if phase != "approval":
                     lookups = traffic.count(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]))
-                    self.assertEqual(2 if phase == "lookup" and arguments[0] == "read-fixture" else 1, lookups)
+                    self.assertEqual(2 if phase == "lookup" and arguments[0] != "run" else 1, lookups)
+
+    def test_cli_probe_wait_returns_the_approved_request(self):
+        folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-waiting-probe"
+        folder.mkdir()
+        marker = folder / "probe.txt"
+        marker.write_bytes(b"waiting probe fixture")
+        cases = ((folder, "probe", ()), (marker, "read-fixture", ("--fixture-read",)))
+        for path, operation, flags in cases:
+            with self.subTest(operation=operation):
+                command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", self.endpoint,
+                           "--token-file", self.state / "launcher.token", "probe", path, "--wait", *flags]
+
+                def pending():
+                    history = self.owner.call("GET", "/v1/requests")["requests"]
+                    return next((item for item in history if item["spec"].get("path") == str(path)), None)
+
+                with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as process:
+                    try:
+                        request = eventually(pending, timeout=4)
+                        self.assertEqual(operation, request["spec"]["operation"])
+                        approved = self.approve(request)
+                        out, err = process.communicate(timeout=4)
+                        self.assertEqual(0, process.returncode, err)
+                        self.assertEqual(approved, json.loads(out))
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
 
     def test_cli_closes_stalled_cancellation_replies_and_drains_output(self):
         upstream_port = self.port
@@ -1164,7 +1195,8 @@ except (mpctl.APIError, OSError, ValueError) as error:
     sys.exit(69)
 """
         cases = [("launch", ["run", "--no-tty", "--", "/usr/bin/printf", "launch result"], b"launch result"),
-                 ("read", ["read-fixture", marker], marker.read_bytes())]
+                 ("read", ["read-fixture", marker], marker.read_bytes()),
+                 ("probe", ["probe", folder], None)]
         for name, arguments, expected in cases:
             with self.subTest(operation=name):
                 traffic = []
@@ -1216,12 +1248,16 @@ except (mpctl.APIError, OSError, ValueError) as error:
                                 self.assertIn(("GET", "/v1/requests?submissionID=" + submission_id), traffic)
                                 route = "/v1/requests/" + request["id"]
                                 self.assertEqual("pending", self.owner.call("GET", route)["state"])
-                                if self.expect_submission_lookup:
+                                if self.expect_submission_lookup and expected is not None:
                                     self.approve(request)
                                 out, err = process.communicate(timeout=5)
                                 if self.expect_submission_lookup:
                                     self.assertEqual(0, process.returncode, err)
-                                    self.assertEqual(expected, out)
+                                    if expected is None:
+                                        self.assertEqual(request, json.loads(out))
+                                        self.assertEqual("pending", self.owner.call("GET", route)["state"])
+                                    else:
+                                        self.assertEqual(expected, out)
                                 else:
                                     self.assertEqual(69, process.returncode, err)
                                     self.assertIn(b"Could not confirm", err)

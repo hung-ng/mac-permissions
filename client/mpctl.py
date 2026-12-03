@@ -32,7 +32,7 @@ class SubmissionInterrupted(Exception):
     pass
 
 
-class FixtureReadInterrupted(Exception):
+class PathRequestInterrupted(Exception):
     pass
 
 
@@ -295,46 +295,89 @@ def send_input(client, path, data, sequence, interrupted):
         raise Unavailable("The helper did not acknowledge the input sequence.")
 
 
-def submit_fixture_read(client, path, submission):
-    body = dict(operation="read-fixture", path=path, submissionID=submission.id)
-    post = partial(client.call, "POST", "/v1/requests", body, before_transmit=submission.begin)
-    try:
-        request = bounded_http_request(post)
-        if not has_request_id(request):
-            raise InvalidResponse("The helper did not return a request ID.")
+class PathRequest:
+    def __init__(self, client, operation, path):
+        self.client = client
+        self.operation = operation
+        self.path = path
+        self.kind = "read" if operation == "read-fixture" else operation
+        self.request = None
+        self._submission = None
+        self._interrupted = threading.Event()
+        self._cancel_signal = 0
+        self._handling_interrupts = False
+
+    def submit(self):
+        submission = RequestSubmission(self._interrupted)
+        self._submission = submission
+        body = dict(operation=self.operation, path=self.path, submissionID=submission.id)
+        post = partial(self.client.call, "POST", "/v1/requests", body, before_transmit=submission.begin)
+        try:
+            request = bounded_http_request(post)
+            if not has_request_id(request):
+                raise InvalidResponse("The helper did not return a request ID.")
+        except APIError as error:
+            if not reply_unavailable(error):
+                raise
+            print(f"{self.kind.capitalize()} request reply unavailable. Looking up submission {submission.id}", file=sys.stderr)
+            try:
+                request = recover_submission(self.client, submission.id)
+            except APIError as lookup_error:
+                raise Unavailable(f"Could not confirm {self.kind} submission {submission.id}. {lookup_error}") from lookup_error
+        self.request = request
+        self._submission = None
         return request
-    except APIError as error:
-        if not reply_unavailable(error):
+
+    def _interrupt(self, signum, _frame):
+        if self._handling_interrupts and not self._cancel_signal:
+            self._cancel_signal = signum
+            self._interrupted.set()
+            raise PathRequestInterrupted()
+
+    def _cancel_interrupted_request(self):
+        submission = self._submission
+        if self.request is None and submission is not None and submission.started():
+            print(f"{self.kind.capitalize()} interrupted. Looking up submission {submission.id}", file=sys.stderr)
+            try:
+                self.request = recover_submission(self.client, submission.id)
+            except APIError as error:
+                raise Unavailable(f"Could not confirm cancellation of {self.kind} submission {submission.id}. {error}") from error
+        if self.request is not None and cancel_request(self.client, self.request["id"]) is None:
+            raise Unavailable(f"Could not confirm cancellation of request {self.request['id']}.")
+        return 128 + self._cancel_signal
+
+    def run(self, consume):
+        previous = {}
+        self._handling_interrupts = True
+        try:
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous[number] = signal.getsignal(number)
+                signal.signal(number, self._interrupt)
+            result = consume(self)
+            self._handling_interrupts = False
+            return result
+        except (PathRequestInterrupted, SubmissionInterrupted):
+            return self._cancel_interrupted_request()
+        except BaseException:
+            self._handling_interrupts = False
+            if self.request is not None:
+                try:
+                    cancel_request(self.client, self.request["id"])
+                except Exception:
+                    pass
             raise
-    print(f"Read request reply unavailable. Looking up submission {submission.id}", file=sys.stderr)
-    try:
-        return recover_submission(client, submission.id)
-    except APIError as error:
-        raise Unavailable(f"Could not confirm read submission {submission.id}. {error}") from error
+        finally:
+            self._handling_interrupts = False
+            for number, handler in previous.items():
+                signal.signal(number, handler)
 
 
 def read_fixture(client, path):
-    request = None
-    submission = None
-    last_state = None
-    interrupted = threading.Event()
-    cancel_signal = 0
-    handling_interrupts = True
-    previous = {}
-
-    def interrupt(signum, _frame):
-        nonlocal cancel_signal
-        if handling_interrupts and not cancel_signal:
-            cancel_signal = signum
-            interrupted.set()
-            raise FixtureReadInterrupted()
-
-    try:
-        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            previous[number] = signal.getsignal(number)
-            signal.signal(number, interrupt)
+    def read(pending):
+        last_state = None
         while True:
             # Check availability before sending a new read request.
+            request = pending.request
             route = "/v1/status" if request is None else "/v1/requests/" + request["id"]
             try:
                 value = read_reply(client, route)
@@ -344,22 +387,19 @@ def read_fixture(client, path):
                         print("Helper disconnected. Waiting for the same read operation to reconnect.", file=sys.stderr)
                     last_state = "disconnected"
                 elif request is not None and error.status == 409 and str(error) == "Unknown route or request":
-                    request = None
+                    pending.request = None
                     print("The previous request is no longer available. The same read needs fresh owner approval.", file=sys.stderr)
                 else:
                     raise
             else:
                 if request is None:
-                    submission = RequestSubmission(interrupted)
-                    request = submit_fixture_read(client, path, submission)
-                    submission = None
+                    request = pending.submit()
                     print("Waiting for owner approval of request " + request["id"], file=sys.stderr)
                     continue
                 state = value["state"]
                 if state == "succeeded":
                     sys.stdout.buffer.write(base64.b64decode(value["result"]["data"]))
                     sys.stdout.buffer.flush()
-                    handling_interrupts = False
                     return 0
                 if state not in ("pending", "blocked"):
                     raise APIError("Read did not succeed: " + state)
@@ -367,28 +407,19 @@ def read_fixture(client, path):
                     print("The real read is blocked. Repair macOS access and retry in the controller.", file=sys.stderr)
                 last_state = state
             time.sleep(.2)
-    except (FixtureReadInterrupted, SubmissionInterrupted):
-        if request is None and submission is not None and submission.started():
-            print(f"Read interrupted. Looking up submission {submission.id}", file=sys.stderr)
-            try:
-                request = recover_submission(client, submission.id)
-            except APIError as error:
-                raise Unavailable(f"Could not confirm cancellation of read submission {submission.id}. {error}") from error
-        if request is not None and cancel_request(client, request["id"]) is None:
-            raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
-        return 128 + cancel_signal
-    except BaseException:
-        handling_interrupts = False
-        if request is not None:
-            try:
-                cancel_request(client, request["id"])
-            except Exception:
-                pass
-        raise
-    finally:
-        handling_interrupts = False
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+
+    return PathRequest(client, "read-fixture", path).run(read)
+
+
+def probe(client, path, *, fixture_read, wait):
+    operation = "read-fixture" if fixture_read else "probe"
+
+    def report(pending):
+        request = pending.submit()
+        dump(wait_request(client, request) if wait else request)
+        return 0
+
+    return PathRequest(client, operation, path).run(report)
 
 
 def dump(value):
@@ -407,7 +438,6 @@ def wait_request(client, request, *, poll=None):
         if state != "pending":
             return value
         if time.monotonic() > deadline:
-            client.call("POST", "/v1/requests/" + request_id + "/cancel", {})
             raise APIError("Approval expired")
         time.sleep(.15)
 
@@ -789,9 +819,7 @@ def main():
             dump(dict(context="CLI process; supplied PID does not change where the probe runs", pid=os.getpid(), reportedPID=options.pid,
                 path=options.path, operation="open-readonly-no-content", errno=error, cause="uncertain", helper=client.call("GET", "/v1/status")))
         else:
-            operation = "read-fixture" if options.fixture_read else "probe"
-            request = client.call("POST", "/v1/requests", dict(operation=operation, path=os.path.abspath(options.path)))
-            dump(wait_request(client, request) if options.wait else request)
+            return probe(client, os.path.abspath(options.path), fixture_read=options.fixture_read, wait=options.wait)
     elif options.action == "get":
         dump(client.call("GET", "/v1/requests/" + options.id))
     else:
