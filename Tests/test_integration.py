@@ -357,6 +357,23 @@ class Integration(unittest.TestCase):
         self.assertEqual(143, self.output(request, timeout=4)[2]["exitCode"])
         self.assertEqual("cancelled", self.owner.call("GET", route)["state"])
 
+    def test_21_finished_command_completes_when_descendant_holds_output_open(self):
+        descendant = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('descendant ready', flush=True)\n"
+            "time.sleep(15)\n"
+        )
+        target = (
+            "import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdout=subprocess.PIPE)\n"
+            "sys.stdout.buffer.write(child.stdout.readline())\n"
+        )
+        request = self.submit(["-c", target, descendant])
+        self.approve(request)
+        stdout, stderr, completed = self.output(request, timeout=6)
+        self.assertEqual((b"descendant ready\n", b"", 0), (stdout, stderr, completed["exitCode"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

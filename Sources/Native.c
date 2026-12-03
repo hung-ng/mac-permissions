@@ -103,6 +103,13 @@ cleanup:
     return result;
 }
 
+int mp_wait_without_reaping(pid_t pid) {
+    siginfo_t info;
+    int result;
+    do { result = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT); } while (result < 0 && errno == EINTR);
+    return result;
+}
+
 int mp_wait(pid_t pid) {
     int status;
     while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return 255; }
