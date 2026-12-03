@@ -31,11 +31,13 @@ def main():
     BUILD_DIR.mkdir(exist_ok=True, parents=True)
     with (BUILD_DIR / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        subprocess.run(["bash", "scripts/build.sh"], cwd=ROOT, env=env, check=True)
+        # An active build or test keeps the lock if this runner is interrupted.
+        run_options = dict(cwd=ROOT, env=env, check=True, pass_fds=(lock.fileno(),))
+        subprocess.run(["bash", "scripts/build.sh"], **run_options)
         if not helper_only:
-            subprocess.run(["bash", "scripts/build-connection.sh"], cwd=ROOT, env=env, check=True)
+            subprocess.run(["bash", "scripts/build-connection.sh"], **run_options)
         subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "Tests", "-p", pattern, "-v"],
-                       cwd=ROOT, env=env, check=True)
+                       **run_options)
 
 
 if __name__ == "__main__":
