@@ -67,6 +67,18 @@ struct ConnectionProfile {
     }
 }
 
+struct ConnectionCheck {
+    let endpoint: URL
+    let certificateSHA256: String
+    let status: [String: Any]
+    let requests: [[String: Any]]
+
+    var summary: [String: Any] {
+        ["connected": true, "endpoint": endpoint.absoluteString, "certificateSHA256": certificateSHA256,
+         "helper": status, "requestCount": requests.count]
+    }
+}
+
 final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     let profile: ConnectionProfile
     lazy var session: URLSession = {
@@ -117,18 +129,21 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
             completion(.success(value))
         }.resume()
     }
-    func check(completion: @escaping (Result<[String: Any], Error>) -> Void) {
+    func check(completion: @escaping (Result<ConnectionCheck, Error>) -> Void) {
         call("GET", "/v1/status") { result in
             switch result {
-            case .failure: completion(result)
+            case .failure(let error): completion(.failure(error))
             case .success(let status):
                 self.call("GET", "/v1/requests") { owner in
                     switch owner {
                     case .failure(let error): completion(.failure(ConnectionFailure.message("Owner view unavailable: \(error). Export an owner connection file from the mini.")))
-                    case .success(let requests):
-                        completion(.success(["connected": true, "endpoint": self.profile.endpoint.absoluteString,
-                            "certificateSHA256": self.profile.certificateSHA256, "helper": status,
-                            "requestCount": (requests["requests"] as? [Any])?.count ?? 0]))
+                    case .success(let ownerView):
+                        guard let requests = ownerView["requests"] as? [[String: Any]] else {
+                            completion(.failure(ConnectionFailure.message("The helper returned an invalid owner request list.")))
+                            return
+                        }
+                        completion(.success(ConnectionCheck(endpoint: self.profile.endpoint,
+                            certificateSHA256: self.profile.certificateSHA256, status: status, requests: requests)))
                     }
                 }
             }
