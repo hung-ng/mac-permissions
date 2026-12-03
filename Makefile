@@ -18,6 +18,6 @@ macbook-package: connection-build
 	bash scripts/package-controller.sh
 macbook-self-test:
 	MAC_PERMISSIONS_APP="$${MAC_PERMISSIONS_APP:-$${MAC_PERMISSIONS_BUILD_DIR:-build}/Mac Permissions.app}" \
-		bash scripts/macbook-self-test.sh "$${PROFILE:-$${MAC_PERMISSIONS_BUILD_DIR:-build}/private-connection/Mini Connection.macpermissions}"
+		bash scripts/macbook-self-test.sh "$${PROFILE:-build/private-connection/Mini Connection.macpermissions}"
 start-t3-macbook:
 	bash scripts/start-t3-macbook.sh

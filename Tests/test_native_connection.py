@@ -267,3 +267,33 @@ class NativeConnection(unittest.TestCase):
                                 env=dict(env, MAC_PERMISSIONS_BUILD_DIR=str(package_build), PROFILE=str(profile)))
         self.assertNotEqual(0, result.returncode)
         self.assertIn("mode 0600", result.stderr)
+
+        checkout = self.folder / "make checkout"
+        default_profile = checkout / "build/private-connection" / profile.name
+        default_profile.parent.mkdir(parents=True)
+        default_profile.write_bytes(profile.read_bytes())
+        default_profile.chmod(0o644)
+        (checkout / "Makefile").write_bytes((ROOT / "Makefile").read_bytes())
+        (checkout / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+        env.pop("PROFILE", None)
+        result = subprocess.run(["make", "macbook-self-test"], cwd=checkout, capture_output=True, text=True, timeout=10,
+                                env=dict(env, MAC_PERMISSIONS_BUILD_DIR=str(package_build)))
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("mode 0600", result.stderr)
+
+    def test_17_failed_publication_clears_the_old_checksum(self):
+        package_build = self.folder / "blocked package build"
+        releases = package_build / "releases"
+        blocked_archive = releases / "Mac-Permissions-MacBook.zip"
+        blocked_archive.mkdir(parents=True)
+        checksum = releases / "SHA256SUMS.txt"
+        checksum.write_text("stale checksum\n")
+        app = pathlib.Path(self.controller).parents[2]
+        (package_build / app.name).symlink_to(app.resolve(), target_is_directory=True)
+        result = subprocess.run(["bash", ROOT / "scripts/package-controller.sh"], cwd=ROOT,
+                                env=dict(os.environ, MAC_PERMISSIONS_BUILD_DIR=str(package_build)),
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("IsADirectoryError", result.stderr)
+        self.assertTrue(blocked_archive.is_dir())
+        self.assertFalse(checksum.exists())

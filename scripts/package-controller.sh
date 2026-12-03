@@ -15,6 +15,20 @@ cp scripts/macbook-self-test.sh "$staging/payload/macbook-self-test.sh"
 chmod 755 "$staging/payload/macbook-self-test.sh"
 ditto -c -k --sequesterRsrc "$staging/payload" "$staging/$archive"
 (cd "$staging" && /usr/bin/shasum -a 256 "$archive") > "$staging/SHA256SUMS.txt"
-mv -f "$staging/$archive" "$release_dir/$archive"
-mv -f "$staging/SHA256SUMS.txt" "$release_dir/SHA256SUMS.txt"
+/usr/bin/python3 - "$staging" "$release_dir" "$archive" <<'PY'
+import fcntl
+import pathlib
+import sys
+
+
+staging, release = map(pathlib.Path, sys.argv[1:3])
+archive = sys.argv[3]
+checksum = release / "SHA256SUMS.txt"
+with (release / ".package.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # Clear the old checksum before changing the ZIP so an interrupted publish leaves no stale pair.
+    checksum.unlink(missing_ok=True)
+    (staging / archive).replace(release / archive)
+    (staging / checksum.name).replace(checksum)
+PY
 echo "Packaged $release_dir/$archive"

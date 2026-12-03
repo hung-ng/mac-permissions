@@ -54,9 +54,9 @@ bash scripts/package-controller.sh
 
 Use a private authenticated network such as Tailscale. The bridge uses TLS 1.3, and the controller pins both the certificate and the expected helper binary.
 
-Transfer the app archive under `build/releases/` and the generated `.macpermissions` profile under `build/private-connection/` through a private channel. The archive contains the controller and a connection-check script. The profile contains the owner credential and must stay private.
+Transfer the app archive and `SHA256SUMS.txt` from `build/releases/`, along with the `.macpermissions` profile from `build/private-connection/`, through a private channel. The profile contains the owner credential and must stay private.
 
-Run `shasum -a 256 -c SHA256SUMS.txt` from the release directory to check the archive. The unpacked `macbook-self-test.sh` looks for the app and profile beside the script.
+On the MacBook, run `shasum -a 256 -c SHA256SUMS.txt` beside the ZIP before extracting it. The unpacked `macbook-self-test.sh` looks for the app and profile beside the script. If you moved the app into `/Applications`, set `MAC_PERMISSIONS_APP="/Applications/Mac Permissions.app"` when running the script.
 
 Open the controller on the other Mac and choose **Open connection file**. The controller checks the certificate and helper identity before enabling approvals. A changed certificate or helper binary requires reviewing the change and generating a new profile.
 
