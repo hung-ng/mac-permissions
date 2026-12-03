@@ -18,6 +18,11 @@ class ClientInput(unittest.TestCase):
             "https://localhost?",
             "https://@localhost",
             "http://localhost:broken",
+            "https://localhost:",
+            "https://bad host",
+            "https://bad\x7fhost",
+            "https://[::1]suffix",
+            "https://prefix[::1]",
         )
         with mock.patch("api.credential", return_value="a" * 64) as credential:
             for endpoint in invalid:
@@ -29,6 +34,12 @@ class ClientInput(unittest.TestCase):
         with mock.patch("api.credential", return_value="a" * 64):
             client = Client("http://127.0.0.1:43187/", "unused")
         self.assertEqual("http://127.0.0.1:43187", client.endpoint)
+
+    def test_accepts_a_bracketed_ipv6_https_origin(self):
+        with mock.patch("api.credential", return_value="a" * 64):
+            for endpoint in ("https://[::1]", "https://[::1]:43187"):
+                with self.subTest(endpoint=endpoint):
+                    self.assertEqual(endpoint, Client(endpoint, "unused").endpoint)
 
 
 class ClientResponse(unittest.TestCase):
