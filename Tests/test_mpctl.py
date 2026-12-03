@@ -37,7 +37,7 @@ class RequestActions(unittest.TestCase):
         self.client.call.side_effect = [self.request, {"ok": "true"}, dict(self.request, state="denied")]
         self.assertEqual({"ok": True}, perform_request_action(self.client, self.request_id, "deny"))
         self.assertEqual([
-            mock.call("GET", self.route),
+            mock.call("GET", self.route, timeout=mock.ANY),
             mock.call("POST", self.route + "/deny", {"fingerprint": self.request["fingerprint"]}),
             mock.call("GET", self.route, timeout=2),
         ], self.client.call.call_args_list)
@@ -47,6 +47,41 @@ class RequestActions(unittest.TestCase):
         with self.assertRaisesRegex(Unavailable, "prior state was succeeded"):
             perform_request_action(self.client, self.request_id, "approve")
         self.assertEqual(2, self.client.call.call_count)
+
+    def test_cancel_distinguishes_acknowledged_and_unconfirmed_no_ops(self):
+        cancelled = dict(self.request, state="cancelled")
+        self.client.call.side_effect = [cancelled, {"ok": True}, cancelled, Unavailable("Reply lost")]
+        self.assertEqual({"ok": True}, perform_request_action(self.client, self.request_id, "cancel"))
+        with self.assertRaisesRegex(Unavailable, "prior state was cancelled"):
+            perform_request_action(self.client, self.request_id, "cancel")
+        self.assertEqual([
+            mock.call("GET", self.route, timeout=mock.ANY),
+            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("GET", self.route, timeout=mock.ANY),
+            mock.call("POST", self.route + "/cancel", {}),
+        ], self.client.call.call_args_list)
+
+    def test_initial_read_deadline_prevents_an_unverified_action(self):
+        release = threading.Event()
+        completed = threading.Event()
+
+        def slow_read(*args, **options):
+            try:
+                release.wait(.7)
+                return self.request
+            finally:
+                completed.set()
+
+        self.client.call.side_effect = slow_read
+        try:
+            with mock.patch("mpctl.RECONNECT_WINDOW", .1):
+                with self.assertRaisesRegex(Unavailable, "Timed out reading the request before sending the action"):
+                    perform_request_action(self.client, self.request_id, "approve")
+            self.assertFalse(completed.is_set())
+            self.client.call.assert_called_once_with("GET", self.route, timeout=mock.ANY)
+        finally:
+            release.set()
+            completed.wait(1)
 
     def test_rejects_a_different_fingerprint_during_recovery(self):
         self.client.call.side_effect = [self.request, Unavailable("Reply lost"),

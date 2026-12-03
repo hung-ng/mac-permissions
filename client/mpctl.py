@@ -80,7 +80,7 @@ def has_request_id(request):
     return isinstance(request_id, str) and bool(request_id)
 
 
-def bounded_request_lookup(lookup, timeout_message, *, report_reconnect=True):
+def bounded_request_lookup(lookup, timeout_message, *, request_timeout=2, report_reconnect=True):
     deadline = time.monotonic() + RECONNECT_WINDOW
     stopped = threading.Event()
     outcome = queue.SimpleQueue()
@@ -89,7 +89,7 @@ def bounded_request_lookup(lookup, timeout_message, *, report_reconnect=True):
         remaining = deadline - time.monotonic()
         if stopped.is_set() or remaining <= 0:
             raise Unavailable(timeout_message)
-        return lookup(timeout=min(2, remaining))
+        return lookup(timeout=min(request_timeout, remaining))
 
     def find_request():
         try:
@@ -142,21 +142,20 @@ def has_new_attempt(before, current):
 def perform_request_action(client, request_id, action):
     request_id = str(uuid.UUID(request_id))
     route = "/v1/requests/" + request_id
-    before = None
-    fingerprint = None
-    body = {}
-    if action != "cancel":
-        before = client.call("GET", route)
-        fingerprint = before.get("fingerprint")
-        if before.get("id") != request_id or not isinstance(fingerprint, str) or not fingerprint:
-            raise InvalidResponse("The helper did not return the matching request and fingerprint.")
-        body["fingerprint"] = fingerprint
+    before = bounded_request_lookup(lambda **options: client.call("GET", route, **options),
+                                    "Timed out reading the request before sending the action.",
+                                    request_timeout=RECONNECT_WINDOW)
+    fingerprint, before_state = before.get("fingerprint"), before.get("state")
+    if (before.get("id") != request_id or not isinstance(fingerprint, str) or not fingerprint
+            or not isinstance(before_state, str)):
+        raise InvalidResponse("The helper did not return the matching request, fingerprint, and state.")
+    body = {} if action == "cancel" else {"fingerprint": fingerprint}
 
     initial_states, outcome_states = REQUEST_ACTION_STATES[action]
     returns_acknowledgement = action in ("cancel", "deny")
 
     def matches_request(value):
-        return value.get("id") == request_id and (fingerprint is None or value.get("fingerprint") == fingerprint)
+        return value.get("id") == request_id and value.get("fingerprint") == fingerprint
 
     try:
         response = client.call("POST", route + "/" + action, body)
@@ -170,9 +169,9 @@ def perform_request_action(client, request_id, action):
     except APIError as error:
         if not reply_unavailable(error):
             raise
-        if before is not None and before.get("state") not in initial_states:
+        if before_state not in initial_states:
             raise Unavailable(f"Could not confirm {action} for request {request_id}. "
-                              f"The prior state was {before.get('state')}.") from error
+                              f"The prior state was {before_state}.") from error
 
     def lookup(**options):
         current = client.call("GET", route, **options)
