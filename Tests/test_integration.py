@@ -693,6 +693,8 @@ class Integration(unittest.TestCase):
         traffic = []
         action_route = None
         stale_view = None
+        trickle_reply = False
+        stop_reply = threading.Event()
 
         class DropActionReply(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -702,7 +704,8 @@ class Integration(unittest.TestCase):
                 nonlocal stale_view
                 _, status, payload = forward_to_helper(self, upstream_port)
                 traffic.append((self.command, self.path))
-                if self.command == "POST" and self.path == action_route and status == 200:
+                action_reply = self.command == "POST" and self.path == action_route and status == 200
+                if action_reply and not trickle_reply:
                     self.close_connection = True
                     return
                 if (stale_view is not None and self.command == "GET" and
@@ -712,7 +715,16 @@ class Integration(unittest.TestCase):
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                if action_reply:
+                    try:
+                        for byte in payload:
+                            self.wfile.write(bytes([byte]))
+                            if stop_reply.wait(.03):
+                                return
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                else:
+                    self.wfile.write(payload)
 
             do_GET = do_POST = relay
 
@@ -720,9 +732,10 @@ class Integration(unittest.TestCase):
             thread = threading.Thread(target=relay.serve_forever, daemon=True)
             thread.start()
             try:
-                for action, state in (("approve", "succeeded"), ("deny", "denied"),
-                                      ("retry", "blocked"), ("cancel", "cancelled")):
-                    with self.subTest(action=action):
+                cases = [("approve", "succeeded", False), ("deny", "denied", False), ("retry", "blocked", False),
+                         ("cancel", "cancelled", False), ("approve", "succeeded", True)]
+                for action, state, trickle_reply in cases:
+                    with self.subTest(action=action, slow_reply=trickle_reply):
                         path = self.temp.name + "/missing" if action == "retry" else self.temp.name
                         request = self.owner.call("POST", "/v1/requests", {"operation": "probe", "path": path})
                         if action == "retry":
@@ -733,9 +746,14 @@ class Integration(unittest.TestCase):
                         stale_view = request if action == "approve" else None
                         traffic.clear()
                         token = "launcher.token" if action == "cancel" else "owner.token"
-                        command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
-                                   "--token-file", self.state / token, action, request["id"]]
-                        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+                        command = [sys.executable, ROOT / "client/mpctl.py"]
+                        if trickle_reply:
+                            script = "import mpctl\nimport sys\nmpctl.RECONNECT_WINDOW = .6\nsys.exit(mpctl.main())"
+                            command = [sys.executable, "-c", script]
+                        command.extend(["--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                                        "--token-file", self.state / token, action, request["id"]])
+                        env = dict(os.environ, PYTHONPATH=str(ROOT / "client")) if trickle_reply else None
+                        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=4 if trickle_reply else 15)
                         self.assertEqual(1, traffic.count(("POST", action_route)))
                         actual = self.owner.call("GET", route)
                         self.assertEqual(state, actual["state"])
@@ -748,6 +766,7 @@ class Integration(unittest.TestCase):
                         if action == "retry":
                             self.assertGreater(actual["result"]["time"], request["result"]["time"])
             finally:
+                stop_reply.set()
                 relay.shutdown()
                 thread.join(timeout=3)
 
