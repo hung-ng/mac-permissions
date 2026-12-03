@@ -20,6 +20,10 @@ class RunCLI(unittest.TestCase):
         self.options = Namespace(command=["/usr/bin/true"], cwd="/", tty=False,
                                  no_tty=True, failure_json=None)
 
+    @staticmethod
+    def inline_thread(*, target, daemon):
+        return SimpleNamespace(start=target, join=lambda timeout: None)
+
     def test_drains_output_when_launch_has_already_stopped(self):
         cases = [("succeeded", 0, False, {}), ("failed", 9, False, APIError("Connection closed")),
                  ("cancelled", 143, True, {})]
@@ -99,10 +103,7 @@ class RunCLI(unittest.TestCase):
             {"ok": True},
         ]
 
-        def inline_thread(*, target, daemon):
-            return SimpleNamespace(start=target)
-
-        with mock.patch("mpctl.threading.Thread", side_effect=inline_thread), \
+        with mock.patch("mpctl.threading.Thread", side_effect=self.inline_thread), \
                 mock.patch("mpctl.os.read", return_value=b"some input"), \
                 mock.patch.object(sys, "stdin", mock.Mock()), mock.patch.object(sys, "stderr", io.StringIO()):
             with self.assertRaisesRegex(APIError, "Could not confirm delivery of input"):
@@ -112,6 +113,30 @@ class RunCLI(unittest.TestCase):
             mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
             mock.call("GET", self.route + "/events?after=0"),
             mock.call("POST", self.route + "/cancel", {}),
+        ])
+
+    def test_uncertain_input_still_drains_all_output_after_exit(self):
+        first = {"stream": "stdout", "data": base64.b64encode(b"first\n").decode()}
+        second = {"stream": "stdout", "data": base64.b64encode(b"second\n").decode()}
+        self.client.call.side_effect = [
+            {"state": "running", "pid": 1234},
+            Unavailable("Input reply lost"),
+            {"events": [first], "next": 1, "complete": False, "exitCode": 9},
+            {"events": [second], "next": 2, "complete": True, "exitCode": 9},
+            {},
+        ]
+        stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+        with stdout, mock.patch.multiple(sys, stdin=mock.Mock(), stdout=stdout, stderr=io.StringIO()), \
+                mock.patch("mpctl.threading.Thread", side_effect=self.inline_thread), \
+                mock.patch("mpctl.os.read", return_value=b"some input"):
+            self.assertEqual(9, run(self.client, self.options))
+            self.assertEqual(b"first\nsecond\n", stdout.buffer.getvalue())
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.route),
+            mock.call("POST", self.route + "/input", {"data": "c29tZSBpbnB1dA==", "eof": False}),
+            mock.call("GET", self.route + "/events?after=0"),
+            mock.call("GET", self.route + "/events?after=1"),
+            mock.call("GET", self.route + "/events?after=2", timeout=1),
         ])
 
     def test_still_rejects_unlaunched_requests(self):
