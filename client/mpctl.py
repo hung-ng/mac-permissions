@@ -452,14 +452,20 @@ class TerminalResize:
             self._updates.put(True)
 
     def _send_updates(self, client, path):
+        confirmed_size = None
         while self._updates.get() and not self._closed:
             # Read the current size after clearing the pending update so a newer signal can queue one more.
             self._pending = False
             size = shutil.get_terminal_size((80, 24))
+            if size == confirmed_size:
+                continue
+            # The helper may apply a different size even if its reply is lost.
+            confirmed_size = None
             post = partial(client.call, "POST", path, dict(rows=size.lines, cols=size.columns))
             try:
-                bounded_http_request(post, timeout=RESIZE_REPLY_TIMEOUT)
-            except APIError:
+                if bounded_http_request(post, timeout=RESIZE_REPLY_TIMEOUT).get("ok") is True:
+                    confirmed_size = size
+            except Exception:
                 pass
 
     def close(self):
