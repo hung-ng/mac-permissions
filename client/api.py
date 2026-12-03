@@ -20,7 +20,7 @@ class Unavailable(APIError):
 
 
 def credential(path):
-    fd = os.open(os.path.expanduser(path), os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(os.path.expanduser(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
