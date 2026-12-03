@@ -60,6 +60,8 @@ On the MacBook, run `shasum -a 256 -c SHA256SUMS.txt` beside the ZIP before extr
 
 Open the controller on the other Mac and choose **Open connection file**. The controller verifies the certificate, helper identity, and owner access before saving the profile or enabling approvals. A changed certificate or helper binary requires reviewing the change and generating a new profile.
 
+After reviewing a helper update, run `python3 scripts/prepare-connection.py --refresh-profile` on the mini. It updates the profile in `build/private-connection/` with the running helper's identity and owner credential and retains the existing bridge certificate. Transfer the refreshed profile privately and open it on the MacBook. For a certificate change or expiry, create a new export and start the bridge with its new configuration.
+
 For a Python controller on another computer, forward the helper's loopback port through an authenticated encrypted connection and pass the local endpoint and owner token file to `client/controller.py`. Keep the helper's plain HTTP listener off the public network.
 
 ## Signing and updates

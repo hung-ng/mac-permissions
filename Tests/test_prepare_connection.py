@@ -133,3 +133,45 @@ class PrepareConnection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "connection already exists"):
             self.export()
         self.assertEqual({path: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}, before)
+
+    def test_refresh_replaces_only_the_helper_identity_and_token(self):
+        config, profile, certificate_sha = self.export()
+        old_profile = json.loads(profile.read_bytes())
+        bridge_files = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in self.output.iterdir() if path != profile}
+        with mock.patch.object(prepare_connection, "authenticated_helper", return_value=("c" * 64, "d" * 64)) as authenticate:
+            paths = prepare_connection.refresh_profile(self.output, self.arguments[1])
+        authenticate.assert_called_once_with(self.arguments[1], self.arguments[-1])
+        self.assertEqual((config, profile, certificate_sha), paths)
+        self.assertEqual(dict(old_profile, helperSHA256="c" * 64, ownerToken="d" * 64), json.loads(profile.read_bytes()))
+        self.assertEqual(0o600, stat.S_IMODE(profile.stat().st_mode))
+        self.assertEqual(bridge_files, {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                                       for path in self.output.iterdir() if path != profile})
+
+    def test_refresh_rejects_an_expired_certificate_before_authenticating(self):
+        _, profile, _ = self.export()
+        original = profile.read_bytes()
+        with mock.patch.object(prepare_connection.subprocess, "run", return_value=mock.Mock(returncode=1)) as certificate, \
+             mock.patch.object(prepare_connection, "authenticated_helper") as authenticate:
+            with self.assertRaisesRegex(ValueError, "invalid or expired"):
+                prepare_connection.refresh_profile(self.output, self.arguments[1])
+        certificate.assert_called_once()
+        authenticate.assert_not_called()
+        self.assertEqual(original, profile.read_bytes())
+
+    def test_refresh_write_failure_preserves_the_existing_profile(self):
+        _, profile, _ = self.export()
+        original = profile.read_bytes()
+        existing_paths = set(self.output.iterdir())
+        write = prepare_connection.private_write
+
+        def fail_before_publish(path, data):
+            write(path, data)
+            raise OSError("Profile write failed")
+
+        with mock.patch.object(prepare_connection, "authenticated_helper", return_value=("c" * 64, "d" * 64)), \
+             mock.patch.object(prepare_connection, "private_write", side_effect=fail_before_publish):
+            with self.assertRaisesRegex(OSError, "Profile write failed"):
+                prepare_connection.refresh_profile(self.output, self.arguments[1])
+        self.assertEqual(original, profile.read_bytes())
+        self.assertEqual(existing_paths, set(self.output.iterdir()))
