@@ -815,6 +815,53 @@ class Integration(unittest.TestCase):
         audit = [json.loads(line) for line in (self.state / "audit.jsonl").read_text().splitlines()]
         self.assertEqual(1, sum(entry["request"] == request["id"] and entry["action"] == "cancelled" for entry in audit))
 
+    def test_cli_cancels_while_downstream_output_is_blocked(self):
+        produced = pathlib.Path(self.temp.name) / "blocked-stdout-fixture-written"
+        byte_count = 1024 * 1024
+        tool = (
+            "import pathlib, signal, sys\n"
+            "signal.alarm(12)\n"
+            "sys.stdout.buffer.write(b'x' * int(sys.argv[1]))\n"
+            "sys.stdout.buffer.flush()\n"
+            "pathlib.Path(sys.argv[2]).touch()\n"
+            "signal.pause()\n"
+        )
+        command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", self.endpoint,
+                   "--token-file", self.state / "launcher.token", "run", "--no-tty", "--",
+                   "/usr/bin/python3", "-c", tool, str(byte_count), produced]
+
+        def pending():
+            history = self.owner.call("GET", "/v1/requests")["requests"]
+            return next((item for item in history if item["spec"].get("args", [])[-1:] == [str(produced)]), None)
+
+        route = None
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                request = eventually(pending, timeout=4)
+                route = "/v1/requests/" + request["id"]
+                self.approve(request)
+                eventually(produced.exists, timeout=4)
+                self.assertTrue(select.select([process.stdout], [], [], 3)[0], "The CLI did not start writing stdout")
+                # Leave the pipe unread and give the CLI time to fill it before sending SIGINT.
+                time.sleep(.1)
+                process.send_signal(signal.SIGINT)
+                eventually(lambda: self.owner.call("GET", route)["state"] == "cancelled", timeout=3)
+                self.assertIsNone(process.poll(), "The CLI closed before stdout was read")
+                out, err = process.communicate(timeout=4)
+                self.assertEqual(143, process.returncode, err)
+                self.assertEqual(byte_count, len(out))
+                self.assertEqual(byte_count, out.count(b"x"))
+            except BaseException:
+                if route is not None:
+                    try:
+                        self.launcher.call("POST", route + "/cancel", {}, timeout=2)
+                    except APIError:
+                        pass
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(5)
+                raise
+
     def test_cli_recovers_submissions_when_replies_stay_open(self):
         upstream_port = self.port
         folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-stalled-reply"

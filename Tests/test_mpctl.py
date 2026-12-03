@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from argparse import Namespace
+from threading import Thread
 from types import SimpleNamespace
 from unittest import mock
 
@@ -120,7 +121,9 @@ class RunCLI(unittest.TestCase):
                                  no_tty=True, failure_json=None)
 
     @staticmethod
-    def inline_thread(*, target, daemon):
+    def inline_thread(*, target, daemon, name=None):
+        if name == "mpctl-cancellation":
+            return Thread(target=target, daemon=daemon, name=name)
         return SimpleNamespace(start=target, join=lambda timeout: None)
 
     def test_drains_output_when_launch_has_already_stopped(self):
@@ -151,7 +154,9 @@ class RunCLI(unittest.TestCase):
                     if not tty:
                         self.assertIn(b"child diagnostic", stderr.buffer.getvalue())
                 terminal.assert_not_called()
-                self.assertEqual([mock.call(target=mock.ANY, daemon=True)] * 4, thread.call_args_list)
+                unnamed = mock.call(target=mock.ANY, daemon=True)
+                dispatcher = mock.call(target=mock.ANY, name="mpctl-cancellation", daemon=True)
+                self.assertEqual([unnamed, dispatcher, unnamed, unnamed, unnamed], thread.call_args_list)
                 self.assertEqual(self.client.call.call_args_list, [
                     mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
                     mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
@@ -354,11 +359,17 @@ class RunCLI(unittest.TestCase):
         cancellations = 0
         polls = 0
 
+        def workers(**options):
+            if options.get("name") == "mpctl-cancellation":
+                return Thread(**options)
+            return mock.Mock()
+
         def call(method, path, body=None, *, abort=None, timeout=None):
             nonlocal cancellations, polls
             if path == self.route:
                 return {"state": "running", "pid": 1234}
             if path.endswith("/cancel"):
+                self.assertIsNot(threading.main_thread(), threading.current_thread())
                 cancellations += 1
                 if cancellations < 3:
                     raise Unavailable("Connection interrupted")
@@ -367,14 +378,12 @@ class RunCLI(unittest.TestCase):
             polls += 1
             self.assertLessEqual(polls, 3)
             if cancellations < 3:
-                before = cancellations
                 signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-                self.assertEqual(before, cancellations)
                 return {"events": [], "next": 0, "complete": False}
             return {"events": [], "next": 0, "complete": True, "exitCode": 143}
 
         self.client.call.side_effect = call
-        with mock.patch("mpctl.threading.Thread"), mock.patch("mpctl.time.sleep"), \
+        with mock.patch("mpctl.threading.Thread", side_effect=workers), mock.patch("mpctl.time.sleep"), \
                 mock.patch("mpctl.bounded_request", side_effect=lambda request, *args, **options: request(timeout=10)), \
                 mock.patch.object(sys, "stderr", io.StringIO()):
             self.assertEqual(143, run(self.client, self.options))
@@ -579,12 +588,12 @@ class RunCLI(unittest.TestCase):
     def test_uncertain_input_checks_for_exit_after_a_stale_output_poll(self):
         feed = None
 
-        def worker(*, target, daemon):
+        def worker(*, target, daemon, name=None):
             nonlocal feed
-            if target.__name__ == "feed":
+            if getattr(target, "__name__", None) == "feed":
                 feed = target
                 return SimpleNamespace(start=lambda: None)
-            return self.inline_thread(target=target, daemon=daemon)
+            return self.inline_thread(target=target, daemon=daemon, name=name)
 
         first = {"stream": "stdout", "data": base64.b64encode(b"first\n").decode()}
         second = {"stream": "stdout", "data": base64.b64encode(b"second\n").decode()}
