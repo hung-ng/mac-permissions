@@ -501,6 +501,8 @@ def run(client, options):
             threading.Thread(target=feed, daemon=True).start()
         cursor = 0
         while True:
+            # A poll already in flight when input fails can still report the tool as running.
+            confirm_input_failure = input_interrupted.is_set()
             result = read_existing_request(client, route + "/events?after=" + str(cursor), interrupted=interrupted)
             for event in result["events"]:
                 output = sys.stderr.buffer if event["stream"] == "stderr" else sys.stdout.buffer
@@ -513,7 +515,7 @@ def run(client, options):
                     print(result["problem"], file=sys.stderr)
                     return 74
                 return result["exitCode"]
-            if input_interrupted.is_set() and "exitCode" not in result and not interrupted.is_set():
+            if confirm_input_failure and "exitCode" not in result and not interrupted.is_set():
                 raise APIError("Could not confirm delivery of input to the running tool.")
             time.sleep(.03)
     except BaseException:
