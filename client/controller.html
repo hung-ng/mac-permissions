@@ -68,7 +68,19 @@ function renderLaunch(a, s) {
     if(s.reportedFailure)detail(a,'Reported failure, cause unverified',s.reportedFailure);
     if(s.reportedLaunchContext)detail(a,'Session launcher context',s.reportedLaunchContext);
 }
-function render(r){let a=el('article'),row=el('div'),s=r.spec;a.dataset.requestId=r.id;row.className='row';let title=el('h3',s.operation==='launch'?((s.requestedExecutable||s.tool.path).split('/').pop()+' · native launch'):s.operation==='probe'?'Protected access probe':s.operation==='reported-failure'?'Reported permission failure':s.operation==='app-management-fixture'?'Disposable app update':'Protected fixture read');let state=el('span',r.state);state.className='state '+r.state;row.append(title,state);a.append(row);a.append(el('small','Request '+r.id));if(s.operation==='launch')renderLaunch(a,s);else a.append(el('pre',s.path));if(s.observedLauncherAncestry)detail(a,'Observed session launcher ancestry',s.observedLauncherAncestry);if(s.operation==='reported-failure'){a.append(el('p',s.explanation));detail(a,'Reported error and observed process',s)}if(s.operation==='app-management-fixture')detail(a,'Exact fixture update',s);if(r.actualAncestry)detail(a,'Observed target process ancestry',r.actualAncestry);if(r.result){a.append(el('p',r.result.explanation));detail(a,'Live operation result',r.result)}if(r.diagnostic)detail(a,'Target result',r.diagnostic);if(r.problem)a.append(el('p',r.problem));detail(a,'Approval fingerprint',r.fingerprint);if(r.state==='pending'){action(a,'Approve this operation','approve',r);action(a,'Deny','deny',r)}if(r.state==='blocked'){a.append(el('p','The operation is still blocked. Repair access in the remote Mac’s Settings, then retry this exact operation.'));action(a,'Retry after macOS repair','retry',r);action(a,'Cancel request','cancel',r)}if(r.state==='running')action(a,'Cancel tool','cancel',r);if(r.state==='failed')a.append(el('p','This command exited with an error. Repair the cause and have the session service submit a fresh launch. Running the command again may repeat side effects.'));return a}
+function render(r){let a=el('article'),row=el('div'),s=r.spec;row.className='row';let title=el('h3',s.operation==='launch'?((s.requestedExecutable||s.tool.path).split('/').pop()+' · native launch'):s.operation==='probe'?'Protected access probe':s.operation==='reported-failure'?'Reported permission failure':s.operation==='app-management-fixture'?'Disposable app update':'Protected fixture read');let state=el('span',r.state);state.className='state '+r.state;row.append(title,state);a.append(row);a.append(el('small','Request '+r.id));if(s.operation==='launch')renderLaunch(a,s);else a.append(el('pre',s.path));if(s.observedLauncherAncestry)detail(a,'Observed session launcher ancestry',s.observedLauncherAncestry);if(s.operation==='reported-failure'){a.append(el('p',s.explanation));detail(a,'Reported error and observed process',s)}if(s.operation==='app-management-fixture')detail(a,'Exact fixture update',s);if(r.actualAncestry)detail(a,'Observed target process ancestry',r.actualAncestry);if(r.result){a.append(el('p',r.result.explanation));detail(a,'Live operation result',r.result)}if(r.diagnostic)detail(a,'Target result',r.diagnostic);if(r.problem)a.append(el('p',r.problem));detail(a,'Approval fingerprint',r.fingerprint);if(r.state==='pending'){action(a,'Approve this operation','approve',r);action(a,'Deny','deny',r)}if(r.state==='blocked'){a.append(el('p','The operation is still blocked. Repair access in the remote Mac’s Settings, then retry this exact operation.'));action(a,'Retry after macOS repair','retry',r);action(a,'Cancel request','cancel',r)}if(r.state==='running')action(a,'Cancel tool','cancel',r);if(r.state==='failed')a.append(el('p','This command exited with an error. Repair the cause and have the session service submit a fresh launch. Running the command again may repeat side effects.'));return a}
+function renderRequest(request, previous) {
+    const row = render(request);
+    row.dataset.requestId = request.id;
+    row.dataset.fingerprint = request.fingerprint;
+    if (previous && previous.dataset.fingerprint === request.fingerprint) {
+        const openSections = new Set(Array.from(previous.querySelectorAll('details[open] > summary'), summary => summary.textContent));
+        for (const summary of row.querySelectorAll('details > summary')) {
+            summary.parentElement.open = openSections.has(summary.textContent);
+        }
+    }
+    return row;
+}
 function updateConnection(available) {
     connected = available;
     const label = available ? 'Connected to remote helper' : 'Disconnected';
@@ -119,8 +131,10 @@ async function updateSnapshot(automatic, actionKey) {
         const reviewing = pendingActions.size || $('article details[open], article :focus');
         const preserveRows = connected && before === appliedCursor &&
             (actionKey ? actionKey !== 'probe' : automatic && reviewing);
+        const previousRows = Array.from(requests.children);
         if (!preserveRows) {
-            requests.replaceChildren(...page.requests.map(render));
+            const previousByID = new Map(previousRows.map(row => [row.dataset.requestId, row]));
+            requests.replaceChildren(...page.requests.map(request => renderRequest(request, previousByID.get(request.id))));
             if(!page.requests.length)requests.append(el('p','No requests yet. Start a tool with mpctl run, or request a live probe.'));
             historyCursor = appliedCursor;
             nextHistoryCursor = page.nextBefore ?? null;
@@ -129,11 +143,11 @@ async function updateSnapshot(automatic, actionKey) {
             $('#older-requests').hidden = !nextHistoryCursor;
             for (const id of recorded) actionFailures.delete(id);
         } else {
-            for (const row of Array.from(requests.children)) {
+            for (const row of previousRows) {
                 const id = row.dataset.requestId;
                 if (!id || (id !== actionKey && !recorded.has(id))) continue;
                 const request = page.requests.find(item => item.id === id);
-                if (request) row.replaceWith(render(request));
+                if (request) row.replaceWith(renderRequest(request, row));
                 else row.remove();
                 if (recorded.has(id)) actionFailures.delete(id);
             }
