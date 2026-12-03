@@ -158,10 +158,13 @@ class Integration(unittest.TestCase):
                 self.assertTrue(ready, "Browser controller did not report its listening address")
                 line = browser.stdout.readline()
                 origin, key = line.removeprefix("Controller: ").strip().split("/#")
-                request = urllib.request.Request(origin + "/api/requests" + route,
-                                                 headers={"Authorization": "Bearer " + key})
+                auth = {"Authorization": "Bearer " + key}
+                request = urllib.request.Request(origin + "/api/requests" + route, headers=auth)
                 with urllib.request.urlopen(request, timeout=5) as response:
                     self.assertEqual(next_page, json.load(response))
+                request = urllib.request.Request(origin + "/api/requests/" + older["id"], headers=auth)
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    self.assertEqual(next_page["requests"][0], json.load(response))
             finally:
                 self.stop_helper(browser)
 

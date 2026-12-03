@@ -188,6 +188,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
             }; return
         }
         guard connected else { replyHandler(nil, "Verify the mini connection before using actions"); return }
+        if path.hasPrefix("requests/"), value["body"] == nil,
+           let id = UUID(uuidString: String(path.dropFirst("requests/".count))) {
+            client.call("GET", "/v1/requests/" + id.uuidString.lowercased(), completion: finish)
+            return
+        }
         if path == "probe" {
             client.call("GET", "/v1/status") { result in
                 switch result {
@@ -222,6 +227,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
                 } while (!request && before);
                 if (!request || request.spec.operation !== 'probe') {
                     throw Error('Only a harmless test probe can be approved in smoke mode');
+                }
+                const latest = await api('requests/' + id);
+                if (latest.id !== id || latest.fingerprint !== request.fingerprint) {
+                    throw Error('Could not read the matching probe request');
                 }
                 historyCursor = page.before ?? null;
                 await refresh();
