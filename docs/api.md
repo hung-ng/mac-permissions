@@ -36,7 +36,7 @@ The request ID is also the session ID.
 - `POST /v1/requests/{id}/input` accepts `{"data":"base64 bytes","eof":false}`. Frames are at most 64 KiB. Pipe EOF closes stdin. PTY EOF sends EOT.
 - `GET /v1/requests/{id}/events?after=0` returns sequenced base64 stdout/stderr chunks and the next cursor. Start at 0 and pass the returned `next` value on the following poll. That acknowledges earlier chunks. There is one output consumer per session.
 - `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY.
-- `POST /v1/requests/{id}/cancel` cancels pending requests or sends SIGTERM to the tool's process group, followed by SIGKILL after two seconds if needed.
+- `POST /v1/requests/{id}/cancel` cancels pending or blocked requests and sends SIGTERM to running tools' process groups, followed by SIGKILL after two seconds if needed. A repeated or late cancellation returns `{"ok":true}` and preserves the recorded outcome.
 
 Completion includes the child's `exitCode`. A signal exit uses 128 plus the signal number. Pipe mode preserves separate streams; PTY mode merges them. The native PTY has a controlling terminal, and the helper records the target's observed ancestry at launch.
 

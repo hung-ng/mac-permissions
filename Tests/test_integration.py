@@ -274,6 +274,31 @@ class Integration(unittest.TestCase):
         finally:
             if process.poll() is None:process.kill();process.wait()
 
+    def test_16_late_cancel_preserves_completed_and_denied_requests(self):
+        for state, code in (("succeeded", 0), ("failed", 7), ("denied", None)):
+            with self.subTest(state=state):
+                request = self.submit(["-c", f"raise SystemExit({code})"])
+                route = "/v1/requests/" + request["id"]
+                if code is None:
+                    self.owner.call("POST", route + "/deny", dict(fingerprint=request["fingerprint"]))
+                else:
+                    self.approve(request)
+                    self.assertEqual(code, self.output(request)[2]["exitCode"])
+
+                self.assertEqual({"ok": True}, self.launcher.call("POST", route + "/cancel", {}))
+                result = self.owner.call("GET", route)
+                self.assertEqual(state, result["state"])
+                self.assertEqual(code, result.get("exitCode"))
+
+    def test_17_repeated_cancel_records_one_decision(self):
+        request = self.submit(["-c", "raise AssertionError('should not run')"])
+        route = "/v1/requests/" + request["id"]
+        for _ in range(2):
+            self.assertEqual({"ok": True}, self.launcher.call("POST", route + "/cancel", {}))
+        self.assertEqual("cancelled", self.owner.call("GET", route)["state"])
+        events = [json.loads(line) for line in (self.state / "audit.jsonl").read_text().splitlines()]
+        self.assertEqual(["requested", "cancelled"], [e["action"] for e in events if e["request"] == request["id"]])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
