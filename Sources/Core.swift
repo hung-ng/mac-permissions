@@ -33,7 +33,7 @@ final class Core {
             guard count == data.count else { try fail("Could not write credential") }; return value
         }
         guard errno == EEXIST else { try fail("Could not create credential") }
-        let readFD = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let readFD = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard readFD >= 0 else { try fail("Could not open credential") }
         defer { close(readFD) }
         var st = stat()

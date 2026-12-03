@@ -12,7 +12,7 @@ func encodedJSON(_ value: Any) throws -> Data { try JSONSerialization.data(withJ
 func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
 func privateData(_ path: String, maximum: Int = 65536) throws -> Data {
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { try connectionFail("Cannot open private connection file: \(String(cString: strerror(errno)))") }
     defer { close(fd) }
     var info = stat()
@@ -33,7 +33,7 @@ func privateJSON(_ path: String) throws -> [String: Any] {
     return value
 }
 func makeImportedFilePrivate(_ path: String) throws {
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { try connectionFail("Cannot open the selected connection file") }
     defer { close(fd) }
     var info = stat()
