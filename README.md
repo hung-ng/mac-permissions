@@ -74,11 +74,10 @@ For distribution, use a Developer ID Application identity and an appropriate not
 
 ```sh
 make test
-make connection-build
 make connection-test
 ```
 
-These commands build development apps and run local integration tests. `make test` rebuilds the helper, so run it separately from an installation whose current binary must retain an existing privacy grant.
+`make test` runs the full suite. `make connection-test` runs only the native controller and bridge suite. Both build ad-hoc signed test apps under `.build/tests`, so the apps and their privacy grants under `build/` are left alone.
 
 ## Security and scope
 

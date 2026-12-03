@@ -13,6 +13,8 @@ import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+BUILD_DIR = pathlib.Path(os.environ.get("MAC_PERMISSIONS_BUILD_DIR", ROOT / "build"))
+HELPER = BUILD_DIR / "Mac Permissions Helper.app/Contents/MacOS/MacPermissionsHelper"
 sys.path.insert(0, str(ROOT / "client"))
 from api import APIError, Client
 
@@ -33,7 +35,6 @@ def wait_for(callback):
     raise AssertionError("Timed out")
 
 
-@unittest.skipUnless((ROOT / "build/Mac Permissions.app/Contents/MacOS/Controller").exists(), "Build native connection apps first")
 class NativeConnection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -42,7 +43,7 @@ class NativeConnection(unittest.TestCase):
         cls.state = cls.folder / "state"
         cls.helper_port, cls.bridge_port = port(), port()
         cls.log = (cls.folder / "process.log").open("wb")
-        cls.helper = subprocess.Popen([str(ROOT / "build/Mac Permissions Helper.app/Contents/MacOS/MacPermissionsHelper"),
+        cls.helper = subprocess.Popen([str(HELPER),
             "--headless", "--state-dir", str(cls.state), "--port", str(cls.helper_port)], stdout=cls.log, stderr=cls.log)
         wait_for(lambda: (cls.state / "owner.token").exists())
         cls.owner = Client("http://127.0.0.1:" + str(cls.helper_port), str(cls.state / "owner.token"))
@@ -57,8 +58,8 @@ class NativeConnection(unittest.TestCase):
         cls.config, cls.profile, _ = module.prepare(cls.folder / "connection", cls.state, "127.0.0.1", [], "Test mini", cls.bridge_port, cls.helper_port)
         cls.profile_value = json.loads(cls.profile.read_text())
         value = json.loads(cls.config.read_text()); value["hosts"].append("localhost"); cls.config.write_text(json.dumps(value)); cls.config.chmod(0o600)
-        cls.controller = str(ROOT / "build/Mac Permissions.app/Contents/MacOS/Controller")
-        cls.bridge_command = [str(ROOT / "build/Mac Permissions Bridge.app/Contents/MacOS/Bridge"), "--headless", "--config", str(cls.config)]
+        cls.controller = str(BUILD_DIR / "Mac Permissions.app/Contents/MacOS/Controller")
+        cls.bridge_command = [str(BUILD_DIR / "Mac Permissions Bridge.app/Contents/MacOS/Bridge"), "--headless", "--config", str(cls.config)]
         cls.bridge = subprocess.Popen(cls.bridge_command, stdout=cls.log, stderr=cls.log)
         def listening():
             try:
@@ -208,7 +209,7 @@ class NativeConnection(unittest.TestCase):
         type(self).helper.terminate();type(self).helper.wait(6)
         result=self.check();self.assertNotEqual(0,result.returncode)
         self.assertIn("mini helper is unavailable",result.stderr)
-        type(self).helper=subprocess.Popen([str(ROOT/"build/Mac Permissions Helper.app/Contents/MacOS/MacPermissionsHelper"),"--headless", "--state-dir",str(self.state),"--port",str(self.helper_port)],stdout=self.log,stderr=self.log)
+        type(self).helper=subprocess.Popen([str(HELPER),"--headless", "--state-dir",str(self.state),"--port",str(self.helper_port)],stdout=self.log,stderr=self.log)
         def connected():
             result=self.check()
             return result if result.returncode==0 else None
