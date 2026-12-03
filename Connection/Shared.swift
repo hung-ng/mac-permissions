@@ -48,10 +48,10 @@ struct ConnectionProfile {
     init(path: String) throws {
         self = try Self.read(path).profile
     }
-    static func read(_ path: String, forImport: Bool = false) throws -> (data: Data, profile: Self) {
-        try readConnectionFile(path, requirePrivate: !forImport) { data, fd, mode in
+    static func read(_ path: String, securingSource: Bool = false) throws -> (data: Data, profile: Self) {
+        try readConnectionFile(path, requirePrivate: !securingSource) { data, fd, mode in
             let profile = try Self(data: data)
-            if forImport, mode & 0o077 != 0, fchmod(fd, 0o600) != 0 {
+            if securingSource, mode & 0o7777 != 0o600, fchmod(fd, 0o600) != 0 {
                 try connectionFail("Cannot make the selected connection file private")
             }
             return (data, profile)
@@ -66,7 +66,8 @@ struct ConnectionProfile {
               let token = value["ownerToken"] as? String, token.count == 64, token.allSatisfy({ $0.isHexDigit }),
               let certificateText = value["certificateDER"] as? String, let der = Data(base64Encoded: certificateText),
               let certificate = SecCertificateCreateWithData(nil, der as CFData), let fingerprint = value["certificateSHA256"] as? String,
-              sha256(der) == fingerprint, let helper = value["helperSHA256"] as? String, helper.count == 64,
+              sha256(der) == fingerprint, let helper = value["helperSHA256"] as? String, helper.utf8.count == 64,
+              helper.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
               let id = value["profileID"] as? String, UUID(uuidString: id) != nil else { try connectionFail("Invalid connection profile. Export a new one on the mini.") }
         endpoint = url; self.token = token; self.certificate = certificate; certificateSHA256 = fingerprint
         helperSHA256 = helper; name = value["name"] as? String ?? components.host!; profileID = id
