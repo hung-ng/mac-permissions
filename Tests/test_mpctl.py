@@ -509,6 +509,39 @@ class RunCLI(unittest.TestCase):
             mock.call("GET", self.route + "/events?after=2", timeout=1),
         ])
 
+    def test_uncertain_input_checks_for_exit_after_a_stale_output_poll(self):
+        feed = None
+
+        def worker(*, target, daemon):
+            nonlocal feed
+            if target.__name__ == "feed":
+                feed = target
+                return SimpleNamespace(start=lambda: None)
+            return self.inline_thread(target=target, daemon=daemon)
+
+        first = {"stream": "stdout", "data": base64.b64encode(b"first\n").decode()}
+        second = {"stream": "stdout", "data": base64.b64encode(b"second\n").decode()}
+
+        def poll(_client, path, **options):
+            if path == self.route:
+                return {"state": "running", "pid": 1234}
+            if path.endswith("after=0"):
+                feed()
+                return {"events": [first], "next": 1}
+            self.assertEqual(self.route + "/events?after=1", path)
+            return {"events": [second], "next": 2, "complete": True, "exitCode": 9}
+
+        self.client.call.side_effect = [Unavailable("Input reply timed out"), {"ok": True}]
+        stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+        with stdout, mock.patch.multiple(sys, stdin=mock.Mock(), stdout=stdout, stderr=io.StringIO()), \
+                mock.patch("mpctl.threading.Thread", side_effect=worker), \
+                mock.patch("mpctl.os.read", return_value=b"some input"), \
+                mock.patch("mpctl.read_existing_request", side_effect=poll):
+            self.assertEqual(9, run(self.client, self.options))
+            self.assertEqual(b"first\nsecond\n", stdout.buffer.getvalue())
+        self.assertEqual([self.route + "/input", self.route + "/events?after=2"],
+                         [call.args[1] for call in self.client.call.call_args_list])
+
     def test_still_rejects_unlaunched_requests(self):
         for state in ("denied", "cancelled"):
             with self.subTest(state=state):
