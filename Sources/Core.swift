@@ -194,6 +194,12 @@ final class Core {
     private func submittedRequest(_ submissionID: String) -> [String: Any]? {
         requests.values.first { $0["submissionID"] as? String == submissionID }
     }
+    private func newSubmissionID(_ value: Any?) throws -> String? {
+        guard let value else { return nil }
+        let id = try submissionIdentifier(value)
+        guard submittedRequest(id) == nil else { try fail("Submission ID is already in use") }
+        return id
+    }
     func handle(method: String, path: String, query: [String: String], body: [String: Any], role: String) throws -> [String: Any] {
         let owner = role == "owner"
         if method == "GET", path == "/v1/status" {
@@ -202,6 +208,7 @@ final class Core {
                "consent": "Initial macOS grants require the owner in the remote Mac's GUI. Product approvals only authorize use of existing access."]
         }
         if method == "POST", path == "/v1/reports" {
+            let submissionID = try newSubmissionID(body["submissionID"])
             guard let pid = body["pid"] as? Int32, pid > 0, let targetPath = body["path"] as? String,
                   targetPath.hasPrefix("/"), let error = body["errno"] as? Int, error > 0 else { try fail("Report requires pid, absolute path, and failing errno") }
             let id = UUID().uuidString.lowercased(), now = clock()
@@ -209,15 +216,15 @@ final class Core {
                  "reportedOperation": body["operation"] as? String ?? "unknown", "observedAncestry": ancestry(pid),
                  "classification": "reported-failure-cause-uncertain", "explanation": "The session service reported this error. Process ancestry is observed now; the failing operation and privacy cause have not been independently verified."]
             let fingerprint = digest(try jsonData(spec))
-            let report: [String: Any] = ["id": id, "state": "reported", "spec": spec, "created": now, "fingerprint": fingerprint]
+            var report: [String: Any] = ["id": id, "state": "reported", "spec": spec, "created": now, "fingerprint": fingerprint]
+            report["submissionID"] = submissionID
             try reserveRequestSlot()
             requests[id] = report
             finishedHistory[id] = now
             audit("reported", id: id, fingerprint: fingerprint); return report
         }
         if method == "POST", path == "/v1/requests" {
-            let submissionID = try body["submissionID"].map(submissionIdentifier)
-            if let submissionID, submittedRequest(submissionID) != nil { try fail("Submission ID is already in use") }
+            let submissionID = try newSubmissionID(body["submissionID"])
             let spec = try normalize(body), id = UUID().uuidString.lowercased(), now = clock()
             let fingerprint = digest(try jsonData(spec))
             var request: [String: Any] = ["id": id, "spec": spec, "fingerprint": fingerprint, "state": "pending", "created": now, "expires": now + 600]

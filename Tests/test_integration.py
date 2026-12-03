@@ -1213,10 +1213,12 @@ except (mpctl.APIError, OSError, ValueError) as error:
 """
         cases = [("launch", ["run", "--no-tty", "--", "/usr/bin/printf", "launch result"], b"launch result"),
                  ("read", ["read-fixture", marker], marker.read_bytes()),
-                 ("probe", ["probe", folder], None),
-                 ("app-update", ["app-fixture-update", app], None)]
+                 ("probe", ["probe", folder], None), ("app-update", ["app-fixture-update", app], None),
+                 ("report", ["report", "--pid", str(os.getpid()), "--path", folder, "--errno", "1"], None)]
         for name, arguments, expected in cases:
             with self.subTest(operation=name):
+                submit_path = "/v1/reports" if name == "report" else "/v1/requests"
+                initial_state = "reported" if name == "report" else "pending"
                 traffic = []
                 submitted = []
                 submission_received = threading.Event()
@@ -1230,7 +1232,7 @@ except (mpctl.APIError, OSError, ValueError) as error:
                     def relay(self):
                         body, status, payload = forward_to_helper(self, upstream_port)
                         traffic.append((self.command, self.path))
-                        submission = self.command == "POST" and self.path == "/v1/requests" and status == 200
+                        submission = self.command == "POST" and self.path == submit_path and status == 200
                         if submission:
                             submitted.append((json.loads(payload), json.loads(body).get("submissionID")))
                             submission_received.set()
@@ -1269,7 +1271,7 @@ except (mpctl.APIError, OSError, ValueError) as error:
                                 self.assertTrue(lookup_started.wait(4), "CLI stayed blocked on the submission reply")
                                 self.assertIn(("GET", "/v1/requests?submissionID=" + submission_id), traffic)
                                 route = "/v1/requests/" + request["id"]
-                                self.assertEqual("pending", self.owner.call("GET", route)["state"])
+                                self.assertEqual(initial_state, self.owner.call("GET", route)["state"])
                                 if self.expect_submission_lookup and expected is not None:
                                     self.approve(request)
                                 out, err = process.communicate(timeout=5)
@@ -1277,15 +1279,15 @@ except (mpctl.APIError, OSError, ValueError) as error:
                                     self.assertEqual(0, process.returncode, err)
                                     if expected is None:
                                         self.assertEqual(request, json.loads(out))
-                                        self.assertEqual("pending", self.owner.call("GET", route)["state"])
+                                        self.assertEqual(initial_state, self.owner.call("GET", route)["state"])
                                     else:
                                         self.assertEqual(expected, out)
                                 else:
                                     self.assertEqual(69, process.returncode, err)
                                     self.assertIn(b"Could not confirm", err)
                                     self.assertEqual(b"", out)
-                                    self.assertEqual("pending", self.owner.call("GET", route)["state"])
-                                self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                                    self.assertEqual(initial_state, self.owner.call("GET", route)["state"])
+                                self.assertEqual(1, traffic.count(("POST", submit_path)))
                                 if name == "app-update":
                                     self.assertEqual("mac-permissions app fixture v1\n", app_marker.read_text())
                                     if self.expect_submission_lookup:
@@ -1312,8 +1314,38 @@ except (mpctl.APIError, OSError, ValueError) as error:
     def test_10_report_preserves_uncertainty(self):
         result = self.launcher.call("POST", "/v1/reports", dict(pid=os.getpid(), path=self.temp.name, errno=1, operation="read"))
         self.assertEqual("reported", result["state"])
+        self.assertNotIn("submissionID", result)
         self.assertEqual("reported-failure-cause-uncertain", result["spec"]["classification"])
         self.assertEqual(os.getpid(), result["spec"]["observedAncestry"][0]["pid"])
+
+    def test_report_submission_lookup_preserves_one_record(self):
+        submission_id = str(uuid.uuid4())
+        body = dict(pid=os.getpid(), path=self.temp.name, errno=1, operation="read", submissionID=submission_id.upper())
+        report = self.launcher.call("POST", "/v1/reports", body)
+        self.assertEqual(submission_id, report.get("submissionID"))
+        lookup = "/v1/requests?submissionID=" + submission_id
+        self.assertEqual(report, self.launcher.call("GET", lookup))
+        self.assertEqual(report, self.owner.call("GET", lookup))
+        with self.assertRaisesRegex(APIError, "Submission ID is already in use"):
+            self.launcher.call("POST", "/v1/reports", body)
+        with self.assertRaisesRegex(APIError, "Submission ID is already in use"):
+            self.launcher.call("POST", "/v1/requests", dict(operation="probe", path=self.temp.name, submissionID=submission_id))
+        with self.assertRaisesRegex(APIError, "Invalid submission ID"):
+            self.launcher.call("POST", "/v1/reports", dict(body, submissionID="invalid"))
+        history = self.owner.call("GET", "/v1/requests")["requests"]
+        self.assertEqual([report], [request for request in history if request.get("submissionID") == submission_id])
+
+    def test_cli_report_returns_the_recorded_report(self):
+        command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", self.endpoint,
+                   "--token-file", self.state / "launcher.token", "report", "--pid", str(os.getpid()),
+                   "--path", self.temp.name, "--errno", "1", "--operation", "read"]
+        cli = subprocess.run(command, capture_output=True, text=True, timeout=4)
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        report = json.loads(cli.stdout)
+        self.assertEqual("reported", report["state"])
+        self.assertEqual("reported-failure-cause-uncertain", report["spec"]["classification"])
+        self.assertEqual(report, self.launcher.call("GET", "/v1/requests/" + report["id"]))
+        self.assertEqual(self.expect_submission_lookup, "submissionID" in report)
 
     def test_11_live_protected_directory_probe_records_ancestry(self):
         path = str(pathlib.Path.home() / "Library/Mail")
