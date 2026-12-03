@@ -346,6 +346,10 @@ class PathRequest:
             raise Unavailable(f"Could not confirm cancellation of request {self.request['id']}.")
         return 128 + self._cancel_signal
 
+    def finish(self):
+        self._handling_interrupts = False
+        return 0
+
     def run(self, consume):
         previous = {}
         self._handling_interrupts = True
@@ -353,9 +357,7 @@ class PathRequest:
             for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 previous[number] = signal.getsignal(number)
                 signal.signal(number, self._interrupt)
-            result = consume(self)
-            self._handling_interrupts = False
-            return result
+            return consume(self)
         except (PathRequestInterrupted, SubmissionInterrupted):
             return self._cancel_interrupted_request()
         except BaseException:
@@ -400,7 +402,7 @@ def read_fixture(client, path):
                 if state == "succeeded":
                     sys.stdout.buffer.write(base64.b64decode(value["result"]["data"]))
                     sys.stdout.buffer.flush()
-                    return 0
+                    return pending.finish()
                 if state not in ("pending", "blocked"):
                     raise APIError("Read did not succeed: " + state)
                 if state == "blocked" and last_state != state:
@@ -417,7 +419,7 @@ def probe(client, path, *, fixture_read, wait):
     def report(pending):
         request = pending.submit()
         dump(wait_request(client, request) if wait else request)
-        return 0
+        return pending.finish()
 
     return PathRequest(client, operation, path).run(report)
 

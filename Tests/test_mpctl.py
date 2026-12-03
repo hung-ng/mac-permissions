@@ -322,6 +322,32 @@ class RunCLI(unittest.TestCase):
             for number, handler in original_handlers.items():
                 install(number, handler)
 
+    def test_completed_fixture_read_keeps_exit_status_when_return_is_interrupted(self):
+        previous_trace = sys.gettrace()
+        delivered = False
+
+        def signal_on_return(frame, event, result):
+            nonlocal delivered
+            if (not delivered and event == "return" and result == 0
+                    and frame.f_globals.get("__name__") == "mpctl" and frame.f_code.co_name == "read"):
+                delivered = True
+                signal.raise_signal(signal.SIGTERM)
+            return signal_on_return
+
+        self.client.call.side_effect = [{}, {"id": "test-request"},
+                                       {"state": "succeeded", "result": {"data": "b2s="}}, {"ok": True}]
+        stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+        with stdout, mock.patch.multiple(sys, stdout=stdout, stderr=io.StringIO()):
+            try:
+                sys.settrace(signal_on_return)
+                self.assertEqual(0, read_fixture(self.client, "/fixture/probe.txt"))
+            finally:
+                sys.settrace(previous_trace)
+            self.assertEqual(b"ok", stdout.buffer.getvalue())
+        self.assertTrue(delivered)
+        self.assertEqual(["/v1/status", "/v1/requests", self.route],
+                         [entry.args[1] for entry in self.client.call.call_args_list])
+
     def test_submission_lookup_rejects_an_empty_request_id(self):
         self.client.call.return_value = {"id": "", "submissionID": self.submission_id}
         with self.assertRaisesRegex(APIError, "did not return the matching submission"):
