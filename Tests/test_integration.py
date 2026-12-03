@@ -234,11 +234,13 @@ class Integration(unittest.TestCase):
             "import os, signal, tty\n"
             "def resized(_signum, _frame):\n"
             "    size = os.get_terminal_size(0)\n"
-            "    print(f'{size.lines}x{size.columns}', flush=True)\n"
+            "    os.write(1, f'{size.lines}x{size.columns}\\n'.encode())\n"
             "tty.setraw(0)\n"
             "signal.signal(signal.SIGWINCH, resized)\n"
             "signal.alarm(6)\n"
             "print('ready', flush=True)\n"
+            "os.read(0, 1)\n"
+            "print('input started', flush=True)\n"
             "while True: signal.pause()\n"
         )
         request = self.submit(["-c", tool], tty=True)
@@ -254,8 +256,8 @@ class Integration(unittest.TestCase):
         frame = dict(data=base64.b64encode(b"x" * 65536).decode(), eof=False)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             sending = pool.submit(self.launcher.call, "POST", route + "/input", frame, timeout=7)
-            with self.assertRaises(concurrent.futures.TimeoutError):
-                sending.result(timeout=.25)
+            eventually(lambda: saw_output(b"input started"), timeout=2)
+            self.assertFalse(sending.done())
             resized = self.launcher.call("POST", route + "/resize", dict(rows=40, cols=120), timeout=1)
             self.assertEqual({"ok": True}, resized)
             eventually(lambda: saw_output(b"40x120"), timeout=2)
