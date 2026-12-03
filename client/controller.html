@@ -115,7 +115,6 @@ async function updateSnapshot(automatic) {
         if (!automatic || !connected) $('#error').textContent='';
         updateConnection(true);
     }catch(e){
-        if (before !== historyCursor) return;
         updateConnection(false);
         $('#error').textContent=e.message;
         if(!window.nativeController&&(!key||e.status===401)){$('#login').hidden=false;$('#content').hidden=true}
