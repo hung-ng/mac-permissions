@@ -493,7 +493,7 @@ class Integration(unittest.TestCase):
                                 process.send_signal(number)
                                 if phase == "lookup":
                                     release.set()
-                                out, err = process.communicate(timeout=12)
+                                out, err = process.communicate(timeout=6)
                                 self.assertEqual(128 + number, process.returncode, err)
                                 self.assertEqual(b"", out)
                             finally:

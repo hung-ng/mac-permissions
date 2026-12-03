@@ -122,6 +122,63 @@ class RunCLI(unittest.TestCase):
             mock.call("GET", self.route),
         ])
 
+    def test_lost_early_cancellation_reply_recovers_and_drains_running_tool(self):
+        def interrupt_submit(*args, **options):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+        self.client.submit.side_effect = interrupt_submit
+        output = {"stream": "stdout", "data": base64.b64encode(b"before cancellation\n").decode()}
+        self.client.call.side_effect = [
+            {"id": "test-request", "submissionID": self.submission_id, "state": "running", "pid": 1234},
+            Unavailable("Cancellation reply lost"),
+            {"ok": True},
+            {"state": "cancelled", "pid": 1234},
+            {"events": [output], "next": 1, "complete": True, "exitCode": 143},
+            {},
+        ]
+        stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+        with stdout, mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.multiple(sys, stdout=stdout, stderr=io.StringIO()):
+            self.assertEqual(143, run(self.client, self.options))
+            self.assertEqual(b"before cancellation\n", stdout.buffer.getvalue())
+        self.client.submit.assert_called_once()
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("POST", self.route + "/cancel", {}),
+            mock.call("GET", self.route),
+            mock.call("GET", self.route + "/events?after=0"),
+            mock.call("GET", self.route + "/events?after=1", timeout=1),
+        ])
+
+    def test_later_signal_can_cancel_after_the_connection_recovers(self):
+        cancellations = 0
+        polls = 0
+
+        def call(method, path, body=None):
+            nonlocal cancellations, polls
+            if path == self.route:
+                return {"state": "running", "pid": 1234}
+            if path.endswith("/cancel"):
+                cancellations += 1
+                if cancellations < 3:
+                    raise Unavailable("Connection interrupted")
+                return {"ok": True}
+            self.assertEqual(self.route + "/events?after=0", path)
+            polls += 1
+            self.assertLessEqual(polls, 2)
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            if cancellations < 3:
+                return {"events": [], "next": 0, "complete": False}
+            return {"events": [], "next": 0, "complete": True, "exitCode": 143}
+
+        self.client.call.side_effect = call
+        with mock.patch("mpctl.threading.Thread"), mock.patch("mpctl.time.sleep"), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(143, run(self.client, self.options))
+        self.assertEqual(3, cancellations)
+        self.assertEqual(2, polls)
+
     def test_submission_lookup_deadline_bounds_a_slow_response(self):
         release = threading.Event()
         completed = threading.Event()

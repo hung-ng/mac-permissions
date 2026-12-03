@@ -227,7 +227,9 @@ def run(client, options):
 
     route = None
     submitting = False
+    cancelling = False
     cancel_sent = False
+    early_cancel_failed = False
     cancel_signal = 0
     interrupted = threading.Event()
     previous = {}
@@ -236,22 +238,30 @@ def run(client, options):
     input_interrupted = threading.Event()
 
     def cancel_request():
-        nonlocal cancel_sent
-        if route is None or cancel_sent:
+        nonlocal cancelling, cancel_sent
+        if route is None or cancelling or cancel_sent:
             return cancel_sent
-        cancel_sent = True
+        cancelling = True
         try:
-            client.call("POST", route + "/cancel", {})
-        except APIError:
-            cancel_sent = False
-        return cancel_sent
+            for _ in range(2):
+                try:
+                    client.call("POST", route + "/cancel", {})
+                except APIError as error:
+                    if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
+                        break
+                else:
+                    cancel_sent = True
+                    break
+            return cancel_sent
+        finally:
+            cancelling = False
 
     def cancel(signum, _frame):
         nonlocal cancel_signal
-        first_signal = not interrupted.is_set()
+        first_signal = cancel_signal == 0
         if first_signal:
             cancel_signal = signum
-        interrupted.set()
+            interrupted.set()
         if route is not None:
             cancel_request()
         elif submitting and first_signal:
@@ -299,6 +309,7 @@ def run(client, options):
             finally:
                 submitting = False
         except SubmissionInterrupted:
+            # The signal can interrupt the inner cleanup before it clears this flag.
             submitting = False
         except APIError as error:
             if not connection_interrupted(error) and not isinstance(error, InvalidResponse):
@@ -313,6 +324,7 @@ def run(client, options):
                 raise Unavailable(f"Could not confirm {action} submission {submission_id}: {lookup_error}") from lookup_error
         route = "/v1/requests/" + request["id"]
         if interrupted.is_set() and not cancel_request():
+            early_cancel_failed = True
             raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
         value = wait_request(client, request, interrupted=interrupted)
         running = value["state"] == "running"
@@ -345,7 +357,8 @@ def run(client, options):
                 raise APIError("Could not confirm delivery of input to the running tool.")
             time.sleep(.03)
     except BaseException:
-        cancel_request()
+        if not early_cancel_failed:
+            cancel_request()
         raise
     finally:
         input_stop.set()
