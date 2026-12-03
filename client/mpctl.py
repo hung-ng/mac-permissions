@@ -21,7 +21,7 @@ def connection_interrupted(error):
     return isinstance(error, Unavailable) or error.status in (502, 503, 504)
 
 
-def read_existing_request(client, path, *, interrupted=None, deadline=None):
+def retry_session_operation(operation, *, interrupted=None, deadline=None):
     recover_until = None
     last_error = None
     while True:
@@ -34,7 +34,7 @@ def read_existing_request(client, path, *, interrupted=None, deadline=None):
                 raise Unavailable("Could not reconnect to the same request.") from last_error
             options["timeout"] = min(2, remaining)
         try:
-            value = client.call("GET", path, **options)
+            value = operation(**options)
         except APIError as error:
             if not connection_interrupted(error) or (interrupted is not None and interrupted.is_set()):
                 raise
@@ -51,6 +51,36 @@ def read_existing_request(client, path, *, interrupted=None, deadline=None):
             if recover_until is not None:
                 print("Reconnected to the same request.", file=sys.stderr)
             return value
+
+
+def read_existing_request(client, path, *, interrupted=None, deadline=None):
+    return retry_session_operation(lambda **options: client.call("GET", path, **options),
+                                   interrupted=interrupted, deadline=deadline)
+
+
+def send_input(client, path, data, sequence, interrupted):
+    body = dict(data=base64.b64encode(data).decode(), eof=not data)
+    if sequence is None:
+        client.call("POST", path, body)
+        return
+
+    body["sequence"] = sequence
+    attempts = 0
+
+    def send(**options):
+        nonlocal attempts
+        attempts += 1
+        return client.call("POST", path, body, **options)
+
+    try:
+        acknowledgement = retry_session_operation(send, interrupted=interrupted)
+    except APIError as error:
+        if attempts > 1:
+            raise Unavailable("Could not confirm delivery of the sequenced input frame.") from error
+        raise
+    next_sequence = acknowledgement.get("nextSequence")
+    if type(next_sequence) is not int or next_sequence != sequence + 1:
+        raise Unavailable("The helper did not acknowledge the input sequence.")
 
 
 def read_fixture(client, path):
@@ -166,10 +196,15 @@ def run(client, options):
             pass
 
     def feed():
+        sequence = 0 if value.get("sequencedInput") is True else None
         try:
-            while not input_stop.is_set():
+            while not input_stop.is_set() and not interrupted.is_set():
                 data = os.read(sys.stdin.fileno(), 32768)
-                client.call("POST", route + "/input", dict(data=base64.b64encode(data).decode(), eof=not data))
+                if input_stop.is_set() or interrupted.is_set():
+                    return
+                send_input(client, route + "/input", data, sequence, interrupted)
+                if sequence is not None:
+                    sequence += 1
                 if not data:
                     break
         except APIError as error:

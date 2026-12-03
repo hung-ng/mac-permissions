@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
-from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, run
+from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, run, send_input
 
 
 class RunCLI(unittest.TestCase):
@@ -94,6 +94,23 @@ class RunCLI(unittest.TestCase):
             mock.call("GET", self.route),
             mock.call("GET", self.route, timeout=.2),
         ])
+
+    def test_retries_the_same_sequenced_input_frame_after_a_lost_reply(self):
+        self.client.call.side_effect = [Unavailable("Input reply lost"), {"ok": True, "nextSequence": 1}]
+        path = self.route + "/input"
+        body = {"sequence": 0, "data": "dHlwZWQ=", "eof": False}
+        with mock.patch("mpctl.time.sleep"), mock.patch.object(sys, "stderr", io.StringIO()):
+            send_input(self.client, path, b"typed", 0, threading.Event())
+        self.assertEqual(self.client.call.call_args_list, [
+            mock.call("POST", path, body),
+            mock.call("POST", path, body, timeout=2),
+        ])
+
+    def test_missing_sequence_acknowledgement_does_not_retry_input(self):
+        self.client.call.return_value = {"ok": True, "nextSequence": True}
+        with self.assertRaisesRegex(Unavailable, "did not acknowledge"):
+            send_input(self.client, self.route + "/input", b"typed", 0, threading.Event())
+        self.client.call.assert_called_once()
 
     def test_uncertain_input_is_reported_and_not_retransmitted(self):
         self.client.call.side_effect = [

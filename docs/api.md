@@ -40,6 +40,8 @@ The request ID is also the session ID.
 - `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY.
 - `POST /v1/requests/{id}/cancel` cancels pending or blocked requests and sends SIGTERM to running tools' process groups, followed by SIGKILL after two seconds if needed. A repeated or late cancellation returns `{"ok":true}` and preserves the recorded outcome.
 
+When a launched request reports `sequencedInput: true`, a launcher can add an integer `sequence` to each input frame, starting at 0. Send the next frame only after the response acknowledges it with `nextSequence`. After a lost response, retry the last frame with the same sequence, bytes, and EOF flag. The helper acknowledges that repeat without a second write. Use one input mode for the life of the session. When a sequenced write fails partway, the helper closes input to protect against resending bytes already accepted by the tool.
+
 Completion includes the child's `exitCode`. A signal exit uses 128 plus the signal number. Pipe mode preserves separate streams; PTY mode merges them. The native PTY has a controlling terminal, and the helper records the target's observed ancestry at launch.
 
 After the launched tool exits, the helper sends SIGTERM to its process group. If members keep an inherited output pipe open for two seconds, the helper sends SIGKILL.
@@ -66,6 +68,6 @@ This performs a read-only open without reading contents. `EPERM` confirms denial
 
 For a blocked protected operation, the owner repairs macOS access on the remote desktop, then calls `POST /v1/requests/{id}/retry` with the original fingerprint. The helper performs the real operation again. Only success changes the result to `succeeded`. `deny` is owner-only and applies to pending or blocked requests.
 
-Requests and sessions live in memory. Credential files survive a restart; approvals do not. `mpctl run` gives brief connection failures a ten-second retry budget for the same request lookup or output cursor. It resumes reading the existing session. If a connection failure makes input delivery uncertain while the tool is still running, `mpctl` reports the problem and requests cancellation of that session. A helper restart requires a fresh launch from the session service with its own retry or native session-resume arguments. `mpctl read-fixture` reconnects and submits the same harmless read for fresh approval.
+Requests and sessions live in memory. Credential files survive a restart; approvals do not. `mpctl run` gives brief connection failures a ten-second retry budget for the same request lookup, output cursor, or sequenced input frame. It uses sequenced input only when the helper advertises it. If input delivery remains uncertain while the tool is still running, `mpctl` reports the problem and requests cancellation of that session. A helper restart requires a fresh launch from the session service with its own retry or native session-resume arguments. `mpctl read-fixture` reconnects and submits the same harmless read for fresh approval.
 
 The audit file records request IDs, fingerprints, timestamps, and decisions. It excludes arguments, environment values, input, output, and credentials. The local browser uses a separate session key, same-origin checks, a loopback Host check, and no CORS access. Request text renders with `textContent`.

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import CoreFoundation
 
 final class HTTPServer {
     let core: Core
@@ -40,7 +41,16 @@ final class HTTPServer {
                     guard parts.count == 4, parts[0] == "v1", parts[1] == "requests",
                           let session = core.queue.sync(execute: { core.sessions[String(parts[2])] }) else { try fail("Unknown session") }
                     guard let encoded = body["data"] as? String, let input = Data(base64Encoded: encoded), input.count <= 65536 else { try fail("Invalid input") }
-                    try session.writeInput(input, eof: body["eof"] as? Bool ?? false); reply(200, ["ok": true]); return
+                    var sequence: Int?
+                    if let value = body["sequence"] {
+                        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                              let integer = value as? Int, (0..<Int.max).contains(integer) else { try fail("Invalid input sequence") }
+                        sequence = integer
+                    }
+                    let next = try session.writeInput(input, eof: body["eof"] as? Bool ?? false, sequence: sequence)
+                    var result: [String: Any] = ["ok": true]
+                    result["nextSequence"] = next
+                    reply(200, result); return
                 }
                 let result = try core.queue.sync { try core.handle(method: method, path: path, query: query, body: body, role: role) }
                 reply(200, result)

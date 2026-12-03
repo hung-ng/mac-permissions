@@ -192,6 +192,34 @@ class Integration(unittest.TestCase):
         self.assertEqual(b"", err); self.assertEqual(0, result["exitCode"])
         self.assertEqual(result["ancestry"][0]["ppid"], self.helper.pid)
 
+    def test_input_sequences_acknowledge_only_the_same_frame(self):
+        request = self.submit(["-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"])
+        self.approve(request)
+        route = "/v1/requests/" + request["id"]
+        self.assertIs(self.launcher.call("GET", route)["sequencedInput"], True)
+
+        first = {"sequence": 0, "data": base64.b64encode(b"first\x00").decode(), "eof": False}
+        second = {"sequence": 1, "data": base64.b64encode(b"second\xff").decode(), "eof": False}
+        eof = {"sequence": 2, "data": "", "eof": True}
+        with self.assertRaisesRegex(APIError, "Invalid input sequence"):
+            self.launcher.call("POST", route + "/input", dict(first, sequence=True))
+        with self.assertRaisesRegex(APIError, "Unexpected input sequence"):
+            self.launcher.call("POST", route + "/input", second)
+        for _ in range(2):
+            self.assertEqual({"ok": True, "nextSequence": 1}, self.launcher.call("POST", route + "/input", first))
+        for conflict in (dict(first, data=second["data"]), dict(first, eof=True)):
+            with self.assertRaisesRegex(APIError, "does not match its acknowledged sequence"):
+                self.launcher.call("POST", route + "/input", conflict)
+        with self.assertRaisesRegex(APIError, "Cannot mix"):
+            self.launcher.call("POST", route + "/input", {"data": "", "eof": False})
+        self.assertEqual(2, self.launcher.call("POST", route + "/input", second)["nextSequence"])
+        with self.assertRaisesRegex(APIError, "Unexpected input sequence"):
+            self.launcher.call("POST", route + "/input", first)
+        for _ in range(2):
+            self.assertEqual({"ok": True, "nextSequence": 3}, self.launcher.call("POST", route + "/input", eof))
+        stdout, stderr, final = self.output(request)
+        self.assertEqual((b"first\x00second\xff", b"", 0), (stdout, stderr, final["exitCode"]))
+
     def test_04_cancel_process_group(self):
         request = self.submit(["-c", "import subprocess,time; subprocess.Popen(['/bin/sleep','60']); time.sleep(60)"])
         self.approve(request)
@@ -246,8 +274,10 @@ class Integration(unittest.TestCase):
         upstream_port = self.port
         traffic = []
         dropped = {}
+        input_frames = {}
         lock = threading.Lock()
         output_reply_lost = threading.Event()
+        eof_acknowledged = threading.Event()
 
         class InterruptedConnection(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -267,6 +297,16 @@ class Integration(unittest.TestCase):
                     upstream.close()
                 with lock:
                     traffic.append((self.command, self.path))
+                    if self.command == "POST" and self.path.endswith("/input"):
+                        frame = json.loads(body)
+                        if "sequence" in frame and status == 200:
+                            frames = input_frames.setdefault(frame["sequence"], [])
+                            frames.append(frame)
+                            if len(frames) == 1:
+                                self.close_connection = True
+                                return
+                            if frame["eof"]:
+                                eof_acknowledged.set()
                     request_path, _, cursor = self.path.partition("/events?after=")
                     if self.command == "GET" and request_path.startswith("/v1/requests/"):
                         if not cursor and "approval" not in dropped:
@@ -292,6 +332,8 @@ class Integration(unittest.TestCase):
             "while not os.path.exists(sys.argv[1]):\n"
             "    if time.monotonic() > deadline: sys.exit(10)\n"
             "    time.sleep(.01)\n"
+            "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
+            "sys.stdout.buffer.flush()\n"
             "print('second', flush=True)\n"
             "sys.exit(9)\n"
         )
@@ -302,19 +344,26 @@ class Integration(unittest.TestCase):
                 command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
                            "--token-file", self.state / "launcher.token", "run", "--no-tty", "--cwd", self.temp.name,
                            "--", "/usr/bin/python3", "-c", script, release]
-                with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                     try:
                         def pending():
                             requests = self.owner.call("GET", "/v1/requests")["requests"]
                             return next((item for item in requests if item["spec"].get("args", [])[-1:] == [str(release)]), None)
 
-                        self.approve(eventually(pending))
+                        approved = self.approve(eventually(pending))
+                        sequenced = approved.get("sequencedInput") is True
+                        data = b"typed\x00\xff\n"
+                        process.stdin.write(data)
+                        process.stdin.close()
+                        process.stdin = None
                         self.assertTrue(output_reply_lost.wait(8), "The CLI did not poll after receiving the first batch")
+                        if sequenced:
+                            self.assertTrue(eof_acknowledged.wait(8), "The CLI did not recover from the lost input acknowledgements")
                         release.touch()
                         out, err = process.communicate(timeout=12)
-                        self.assertEqual(b"first\nsecond\n", out, err)
+                        self.assertEqual(b"first\n" + data + b"second\n", out, err)
                         self.assertEqual(9, process.returncode, err)
-                        self.assertEqual(2, err.count(b"Reconnected to the same request."))
+                        self.assertGreaterEqual(err.count(b"Reconnected to the same request."), 2)
                     finally:
                         release.touch()
                         if process.poll() is None:
@@ -327,6 +376,10 @@ class Integration(unittest.TestCase):
         self.assertGreaterEqual(traffic.count(("GET", dropped["approval"])), 2)
         self.assertGreaterEqual(traffic.count(("GET", dropped["output"])), 2)
         self.assertFalse(any(method == "POST" and path.endswith("/cancel") for method, path in traffic))
+        if sequenced:
+            self.assertEqual({0, 1}, input_frames.keys())
+            for frames in input_frames.values():
+                self.assertEqual([frames[0], frames[0]], frames)
 
     def test_09_loopback_http_auth_and_browser_boundary(self):
         for headers, expected in [({},401), ({"Authorization":"Bearer " + self.owner.token,"Origin":"https://attacker.invalid"},403),

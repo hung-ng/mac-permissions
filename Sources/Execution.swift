@@ -2,6 +2,13 @@ import Foundation
 import Darwin
 
 final class Session {
+    private enum InputMode: Equatable { case legacy, sequenced }
+    private struct InputReceipt: Equatable {
+        let sequence: Int
+        let fingerprint: String
+        let eof: Bool
+    }
+
     let lock = NSLock()
     let id: String
     let spec: [String: Any]
@@ -21,6 +28,8 @@ final class Session {
     private var cancellationEscalation: DispatchGroup?
     private let clock: () -> TimeInterval
     private var retainedSince: TimeInterval?
+    private var inputMode: InputMode?
+    private var lastInputReceipt: InputReceipt?
 
     init(id: String, spec: [String: Any], clock: @escaping () -> TimeInterval) throws {
         let terminal = spec["tty"] as? Bool ?? false
@@ -116,10 +125,41 @@ final class Session {
         }
         return result
     }
-    func writeInput(_ data: Data, eof: Bool) throws {
+    @discardableResult
+    func writeInput(_ data: Data, eof: Bool, sequence: Int? = nil) throws -> Int? {
         inputLock.lock(); defer { inputLock.unlock() }
+        let mode: InputMode = sequence == nil ? .legacy : .sequenced
+        guard inputMode == nil || inputMode == mode else { try fail("Cannot mix sequenced and unsequenced input") }
+        let receipt = sequence.map { InputReceipt(sequence: $0, fingerprint: digest(data), eof: eof) }
+        if let receipt {
+            if let lastInputReceipt, receipt.sequence == lastInputReceipt.sequence {
+                guard receipt == lastInputReceipt else { try fail("Input frame does not match its acknowledged sequence") }
+                return receipt.sequence + 1
+            }
+            let expected = lastInputReceipt.map { $0.sequence + 1 } ?? 0
+            guard receipt.sequence == expected else { try fail("Unexpected input sequence") }
+        }
+
         guard input >= 0 else { try fail("Input is closed") }
+        inputMode = mode
         // Writes run outside the API queue and may wait for the target to consume input.
+        do {
+            try writeInputBytes(data)
+            if eof {
+                if tty { try writeInputBytes(Data([4])) }
+                else { close(input); input = -1 }
+            }
+        } catch {
+            if mode == .sequenced {
+                // The tool may have received a prefix. Close input so that frame cannot be written again.
+                close(input); input = -1
+            }
+            throw error
+        }
+        lastInputReceipt = receipt
+        return receipt.map { $0.sequence + 1 }
+    }
+    private func writeInputBytes(_ data: Data) throws {
         try data.withUnsafeBytes { bytes in
             var offset = 0
             while offset < data.count {
@@ -127,10 +167,6 @@ final class Session {
                 if count < 0 && errno == EINTR { continue }
                 if count <= 0 { try fail("Target input closed") }; offset += count
             }
-        }
-        if eof {
-            if tty { var eot: UInt8 = 4; _ = write(input, &eot, 1) }
-            else { close(input); input = -1 }
         }
     }
     @discardableResult
