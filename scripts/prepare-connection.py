@@ -2,6 +2,7 @@
 """Export a private pinned-TLS connection profile for the owner's MacBook."""
 import argparse
 import base64
+import ctypes
 import hashlib
 import ipaddress
 import json
@@ -17,7 +18,9 @@ import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "client"))
-from api import Client, credential
+from api import Client
+
+RENAME_EXCL = 0x00000004
 
 
 def private_write(path, data):
@@ -25,6 +28,15 @@ def private_write(path, data):
     with os.fdopen(fd, "wb") as file:
         os.fchmod(file.fileno(), 0o600)
         file.write(data)
+
+
+def publish_export(staging, output):
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(staging), os.fsencode(output), RENAME_EXCL) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), output)
 
 
 def tailscale_self():
@@ -65,7 +77,7 @@ def prepare(output, state, bind, hosts, name, port, helper_port, helper_sha=None
         status = client.call("GET", "/v1/status")
         client.call("GET", "/v1/requests")
         helper_sha = status["helper"]["sha256"]
-        owner_token = credential(str(pathlib.Path(state) / "owner.token"))
+        owner_token = client.token
     config_path = output / "bridge.json"
     profile_path = output / "Mini Connection.macpermissions"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -117,7 +129,7 @@ def prepare(output, state, bind, hosts, name, port, helper_port, helper_sha=None
             certificateSHA256=fingerprint, helperSHA256=helper_sha)
         private_write(staging / config_path.name, json.dumps(bridge, indent=2).encode())
         private_write(staging / profile_path.name, json.dumps(profile, indent=2).encode())
-        staging.rename(output)
+        publish_export(staging, output)
     return config_path, profile_path, fingerprint
 
 

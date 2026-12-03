@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -34,11 +35,54 @@ class PrepareConnection(unittest.TestCase):
                 prepare_connection.prepare(*self.arguments)
         self.assertEqual(list(self.folder.iterdir()), [])
 
+    def test_export_keeps_the_token_the_helper_authenticated(self):
+        authenticated_token = "a" * 64
+        helper_hash = "b" * 64
+        state = self.folder / "state"
+        state.mkdir(mode=0o700)
+        token_path = state / "owner.token"
+        replacement = state / "new.token"
+        prepare_connection.private_write(token_path, authenticated_token.encode())
+        prepare_connection.private_write(replacement, b"c" * 64)
+        routes = []
+
+        def helper_response(_opener, request, *, timeout):
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(request.get_header("Authorization"), "Bearer " + authenticated_token)
+            routes.append(request.selector)
+            if request.selector == "/v1/status":
+                return io.BytesIO(json.dumps({"helper": {"sha256": helper_hash}}).encode())
+            self.assertEqual(request.selector, "/v1/requests")
+            replacement.replace(token_path)
+            return io.BytesIO(b'{"requests":[]}')
+
+        with mock.patch("urllib.request.OpenerDirector.open", autospec=True, side_effect=helper_response):
+            _, profile, _ = prepare_connection.prepare(*self.arguments)
+        connection = json.loads(profile.read_bytes())
+        self.assertEqual(routes, ["/v1/status", "/v1/requests"])
+        self.assertEqual(connection["ownerToken"], authenticated_token)
+        self.assertEqual(connection["helperSHA256"], helper_hash)
+
     def test_interrupted_generation_leaves_no_export(self):
         with mock.patch.object(prepare_connection.subprocess, "run", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.export()
         self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_export_preserves_a_destination_created_during_generation(self):
+        publish = prepare_connection.publish_export
+
+        def create_destination(staging, output):
+            output.mkdir()
+            self.destination_inode = output.stat().st_ino
+            publish(staging, output)
+
+        with mock.patch.object(prepare_connection, "publish_export", side_effect=create_destination):
+            with self.assertRaises(FileExistsError):
+                self.export()
+        self.assertEqual(self.destination_inode, self.output.stat().st_ino)
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(list(self.folder.iterdir()), [self.output])
 
     def test_retry_after_profile_write_failure_publishes_complete_private_export(self):
         private_write = prepare_connection.private_write
