@@ -374,6 +374,37 @@ class Integration(unittest.TestCase):
         stdout, stderr, completed = self.output(request, timeout=6)
         self.assertEqual((b"descendant ready\n", b"", 0), (stdout, stderr, completed["exitCode"]))
 
+    def test_22_cancel_escalates_after_output_closes(self):
+        heartbeat = pathlib.Path(self.temp.name) / "cancel-heartbeat"
+        descendant = (
+            "import pathlib, signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "heartbeat = pathlib.Path(sys.argv[1])\n"
+            "deadline = time.monotonic() + 15\n"
+            "while time.monotonic() < deadline and not heartbeat.with_suffix('.stop').exists():\n"
+            "    with heartbeat.open('ab') as file:\n"
+            "        file.write(b'.')\n"
+            "    time.sleep(.05)\n"
+        )
+        target = (
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', *sys.argv[1:]],\n"
+            "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "time.sleep(15)\n"
+        )
+        request = self.submit(["-c", target, descendant, str(heartbeat)])
+        try:
+            self.approve(request)
+            eventually(heartbeat.exists)
+            route = "/v1/requests/" + request["id"]
+            self.launcher.call("POST", route + "/cancel", {})
+            self.assertEqual(143, self.output(request, timeout=6)[2]["exitCode"])
+            size = heartbeat.stat().st_size
+            time.sleep(.25)
+            self.assertEqual(size, heartbeat.stat().st_size)
+        finally:
+            heartbeat.with_suffix(".stop").touch()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
