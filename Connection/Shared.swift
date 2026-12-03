@@ -102,6 +102,7 @@ struct ConnectionCheck {
 }
 
 final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
+    static let resourceTimeout: TimeInterval = 10
     let profile: ConnectionProfile
     private let lifecycle = NSLock()
     private var closed = false
@@ -109,7 +110,8 @@ final class PinnedClient: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
         configuration.httpCookieStorage = nil; configuration.urlCache = nil
-        configuration.timeoutIntervalForRequest = 7; configuration.timeoutIntervalForResource = 10
+        configuration.timeoutIntervalForRequest = 7
+        configuration.timeoutIntervalForResource = PinnedClient.resourceTimeout
         configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import AppKit
 import WebKit
 import UniformTypeIdentifiers
@@ -251,8 +252,11 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
     }
 }
 
+// The headless commands make four requests and can use two more to read back an approval.
+private let headlessProbeTimeout = PinnedClient.resourceTimeout * 6 + 5
+
 private extension PinnedClient {
-    func approveProbe(_ id: UUID, fingerprint: String,
+    func approveProbe(_ id: UUID, path: String, fingerprint: String,
                       completion: @escaping (Result<[String: Any], Error>) -> Void) {
         let requestID = id.uuidString.lowercased()
         let route = "/v1/requests/" + requestID
@@ -260,9 +264,11 @@ private extension PinnedClient {
         func hasProbeResult(_ value: [String: Any]) -> Bool {
             guard value["id"] as? String == requestID, value["fingerprint"] as? String == fingerprint,
                   let spec = value["spec"] as? [String: Any], spec["operation"] as? String == "probe",
-                  let result = value["result"] as? [String: Any],
+                  spec["path"] as? String == path,
+                  let result = value["result"] as? [String: Any], result["path"] as? String == path,
                   result["operation"] as? String == "open-readonly-no-content",
-                  let code = result["errno"] as? Int else { return false }
+                  let number = result["errno"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let code = number as? Int32, code >= 0 else { return false }
             return value["state"] as? String == (code == 0 ? "succeeded" : "blocked")
         }
 
@@ -329,7 +335,7 @@ func headlessSelfTest(profilePath: String, probeOverride: String?) -> Never {
                               let fingerprint = request["fingerprint"] as? String else {
                             failure(ConnectionFailure.message("The mini returned an invalid probe request")); return
                         }
-                        client.approveProbe(id, fingerprint: fingerprint) { approvalResult in
+                        client.approveProbe(id, path: path, fingerprint: fingerprint) { approvalResult in
                             switch approvalResult {
                             case .failure(let error): failure(error)
                             case .success(let approval):
@@ -345,7 +351,7 @@ func headlessSelfTest(profilePath: String, probeOverride: String?) -> Never {
                 }
             }
         }
-        guard group.wait(timeout: .now() + 35) == .success else {
+        guard group.wait(timeout: .now() + headlessProbeTimeout) == .success else {
             fputs("Native self-test timed out\n", stderr); client.close(); exit(1)
         }
         client.close(); exit(code)
@@ -387,15 +393,16 @@ func headlessApprove(profilePath: String, requestID: String) -> Never {
                     case .success(let request):
                         guard request["state"] as? String == "pending",
                               let spec = request["spec"] as? [String: Any], spec["operation"] as? String == "probe",
+                              let path = spec["path"] as? String,
                               let fingerprint = request["fingerprint"] as? String else {
                             finish(.failure(ConnectionFailure.message("Only a pending harmless probe can be approved by this test command"))); return
                         }
-                        client.approveProbe(uuid, fingerprint: fingerprint, completion: finish)
+                        client.approveProbe(uuid, path: path, fingerprint: fingerprint, completion: finish)
                     }
                 }
             }
         }
-        guard group.wait(timeout: .now() + 25) == .success else {
+        guard group.wait(timeout: .now() + headlessProbeTimeout) == .success else {
             fputs("Native approval timed out\n", stderr); client.close(); exit(1)
         }
         client.close(); exit(code)
