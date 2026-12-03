@@ -365,6 +365,76 @@ def acknowledge_output(client, route, cursor):
     acknowledgement.join(timeout=timeout)
 
 
+def cancel_launch(client, request_id):
+    """Return a terminal view, an empty acknowledgement, or None if unconfirmed."""
+    route = "/v1/requests/" + request_id
+    post = partial(client.call, "POST", route + "/cancel", {})
+    for _ in range(2):
+        try:
+            if bounded_http_request(post, timeout=RECONNECT_WINDOW / 2).get("ok") is not True:
+                raise InvalidResponse("The helper did not acknowledge cancellation.")
+        except APIError as error:
+            if not reply_unavailable(error):
+                return None
+        else:
+            return {}
+    try:
+        observed = read_reply(client, route)
+    except APIError:
+        return None
+    state = observed.get("state")
+    finished = observed.get("pid") is not None and state in ("succeeded", "failed")
+    if observed.get("id") == request_id and (state == "cancelled" or finished):
+        return observed
+    return None
+
+
+class CancellationAttempt:
+    def __init__(self):
+        self.finished = threading.Event()
+        self.result = None
+
+    def wait(self):
+        self.finished.wait()
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+class LaunchCancellation:
+    def __init__(self, client, request_id):
+        self.attempt = None
+        self._queued = queue.SimpleQueue()
+        send = partial(cancel_launch, client, request_id)
+        threading.Thread(target=partial(self._dispatch, send), name="mpctl-cancellation", daemon=True).start()
+
+    def request(self):
+        attempt = self.attempt
+        if attempt is None or (attempt.finished.is_set() and attempt.result is None):
+            attempt = CancellationAttempt()
+            self.attempt = attempt
+            self._queued.put(attempt)
+        return attempt
+
+    def _dispatch(self, send):
+        confirmed = None
+        while True:
+            attempt = self._queued.get()
+            if attempt is None:
+                return
+            try:
+                if confirmed is None:
+                    confirmed = send()
+                attempt.result = confirmed
+            except BaseException as error:
+                attempt.result = error
+            finally:
+                attempt.finished.set()
+
+    def close(self):
+        self._queued.put(None)
+
+
 def run(client, options):
     command = options.command
     if command and command[0] == "--":
@@ -387,8 +457,8 @@ def run(client, options):
     submitting = False
     submission_started = False
     submission_gate = threading.Lock()
-    cancel_requested = False
-    cancellation_resolved = False
+    cancellation = None
+    handled_cancellation = None
     cancellation_view = None
     poll_outcome = None
     early_cancel_failed = False
@@ -409,44 +479,27 @@ def run(client, options):
     def submit_launch(**request_options):
         return client.submit(*launch_args, before_send=begin_submission_send, **request_options, **extra)
 
-    def cancel_request():
-        nonlocal cancel_requested, cancellation_resolved, cancellation_view
-        cancel_requested = False
-        if route is None or cancellation_resolved:
-            return cancellation_resolved
-        post = partial(client.call, "POST", route + "/cancel", {})
-        for _ in range(2):
-            try:
-                if bounded_http_request(post, timeout=RECONNECT_WINDOW / 2).get("ok") is not True:
-                    raise InvalidResponse("The helper did not acknowledge cancellation.")
-            except APIError as error:
-                if not reply_unavailable(error):
-                    return False
-            else:
-                cancellation_resolved = True
-                return True
-        try:
-            observed = read_reply(client, route)
-        except APIError:
-            return False
-        state = observed.get("state")
-        finished = observed.get("pid") is not None and state in ("succeeded", "failed")
-        if observed.get("id") == request["id"] and (state == "cancelled" or finished):
-            cancellation_view = observed
-            cancellation_resolved = True
-        return cancellation_resolved
+    def observe_cancellation(attempt):
+        nonlocal handled_cancellation, cancellation_view
+        handled_cancellation = attempt
+        observed = attempt.wait()
+        cancellation_view = observed or None
+        return observed is not None
+
+    def cancellation_pending():
+        return cancellation.attempt is not handled_cancellation
 
     def process_cancellation():
-        if cancel_requested and not cancel_request():
+        if cancellation_pending() and not observe_cancellation(cancellation.attempt):
             print(f"Could not confirm cancellation of request {request['id']}.", file=sys.stderr)
 
     def await_poll(outcome, *, timeout):
         nonlocal poll_outcome
         poll_outcome = outcome
         try:
-            if not cancel_requested:
+            if not cancellation_pending():
                 reply = outcome.get(timeout=timeout)
-                if not cancel_requested:
+                if not cancellation_pending():
                     return reply
             raise PollInterrupted()
         finally:
@@ -462,18 +515,18 @@ def run(client, options):
             except PollInterrupted:
                 continue
             except APIError:
-                if not cancel_requested:
+                if not cancellation_pending():
                     raise
 
     def cancel(signum, _frame):
-        nonlocal cancel_signal, cancel_requested
+        nonlocal cancel_signal
         first_signal = cancel_signal == 0
         if first_signal:
             cancel_signal = signum
             interrupted.set()
-        if route is not None:
-            cancel_requested = True
-            # Wake the main thread without creating a worker from the signal handler.
+        if cancellation is not None:
+            # Queue cancellation even if the main thread is blocked writing output.
+            cancellation.request()
             if poll_outcome is not None:
                 poll_outcome.put(None)
         elif submitting and first_signal:
@@ -538,9 +591,12 @@ def run(client, options):
                 action = "cancellation of" if interrupted.is_set() else "launch"
                 raise Unavailable(f"Could not confirm {action} submission {submission_id}: {lookup_error}") from lookup_error
         route = "/v1/requests/" + request["id"]
-        if interrupted.is_set() and not cancel_request():
-            early_cancel_failed = True
-            raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
+        cancellation = LaunchCancellation(client, request["id"])
+        if interrupted.is_set():
+            attempt = cancellation.attempt or cancellation.request()
+            if not observe_cancellation(attempt):
+                early_cancel_failed = True
+                raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
         value = wait_request(client, request, poll=poll_session)
         running = value["state"] == "running"
         if not running and value.get("pid") is None:
@@ -575,14 +631,21 @@ def run(client, options):
             time.sleep(.03)
     except BaseException:
         if not early_cancel_failed:
-            cancel_request()
+            if cancellation is not None:
+                cancellation.request().wait()
+            elif route is not None:
+                cancel_launch(client, request["id"])
         raise
     finally:
         input_stop.set()
-        if saved_terminal:
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_terminal)
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+        try:
+            if saved_terminal:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved_terminal)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+            if cancellation is not None:
+                cancellation.close()
 
 
 def main():
