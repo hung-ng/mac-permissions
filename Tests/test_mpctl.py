@@ -160,15 +160,15 @@ class RunCLI(unittest.TestCase):
                 self.assertEqual(self.client.call.call_args_list, [
                     mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
                     mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
-                    mock.call("GET", self.route + "/events?after=" + str(len(events)), timeout=1),
+                    mock.call("GET", self.route + "/events?after=" + str(len(events)), abort=mock.ANY, timeout=mock.ANY),
                 ])
 
     def test_final_ack_wait_has_a_deadline(self):
-        with mock.patch("mpctl.threading.Thread") as worker:
+        with mock.patch("mpctl.time.monotonic", return_value=40), \
+                mock.patch("mpctl.read_reply", side_effect=Unavailable("Reply lost")) as poll:
             acknowledge_output(self.client, self.route, 4)
-        worker.assert_called_once_with(target=mock.ANY, daemon=True)
-        worker.return_value.start.assert_called_once_with()
-        worker.return_value.join.assert_called_once_with(timeout=1)
+        self.assertEqual([mock.call(self.client, self.route + "/events?after=4", timeout=.5, deadline=41)] * 2,
+                         poll.call_args_list)
 
     def test_unreadable_launch_reply_recovers_the_same_accepted_request(self):
         self.client.submit.side_effect = InvalidResponse("Helper returned an invalid JSON response")
@@ -267,7 +267,7 @@ class RunCLI(unittest.TestCase):
                     event = {"stream": "stdout", "data": base64.b64encode(b"finished\n").decode()}
                     replies.extend([{"events": [event], "next": 1, "complete": True, "exitCode": exit_status}, {}])
                     calls.extend([mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
-                                  mock.call("GET", self.route + "/events?after=1", timeout=1)])
+                                  mock.call("GET", self.route + "/events?after=1", abort=mock.ANY, timeout=mock.ANY)])
                 self.client.call.side_effect = replies
                 stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
                 with stdout, mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
@@ -352,7 +352,7 @@ class RunCLI(unittest.TestCase):
             mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
-            mock.call("GET", self.route + "/events?after=1", timeout=1),
+            mock.call("GET", self.route + "/events?after=1", abort=mock.ANY, timeout=mock.ANY),
         ])
 
     def test_later_signal_can_cancel_after_the_connection_recovers(self):
@@ -582,7 +582,7 @@ class RunCLI(unittest.TestCase):
                       abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=1", abort=mock.ANY, timeout=mock.ANY),
-            mock.call("GET", self.route + "/events?after=2", timeout=1),
+            mock.call("GET", self.route + "/events?after=2", abort=mock.ANY, timeout=mock.ANY),
         ])
 
     def test_uncertain_input_checks_for_exit_after_a_stale_output_poll(self):

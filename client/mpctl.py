@@ -19,6 +19,7 @@ from api import APIError, InvalidResponse, Unavailable, Client, RequestAbort, de
 
 RECONNECT_WINDOW = 10
 RESIZE_REPLY_TIMEOUT = 1
+OUTPUT_ACK_TIMEOUT = 1
 REQUEST_ACTION_STATES = {
     "approve": (("pending",), ("running", "succeeded", "blocked", "failed")),
     "deny": (("pending", "blocked"), ("denied",)),
@@ -353,17 +354,15 @@ def wait_request(client, request, *, poll=None):
 
 
 def acknowledge_output(client, route, cursor):
-    timeout = 1
-
-    def send():
+    path = route + "/events?after=" + str(cursor)
+    deadline = time.monotonic() + OUTPUT_ACK_TIMEOUT
+    for _ in range(2):
         try:
-            client.call("GET", route + "/events?after=" + str(cursor), timeout=timeout)
-        except APIError:
-            pass
-
-    acknowledgement = threading.Thread(target=send, daemon=True)
-    acknowledgement.start()
-    acknowledgement.join(timeout=timeout)
+            read_reply(client, path, timeout=OUTPUT_ACK_TIMEOUT / 2, deadline=deadline)
+        except APIError as error:
+            if reply_unavailable(error):
+                continue
+        return
 
 
 def cancel_launch(client, request_id):

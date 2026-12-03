@@ -684,6 +684,90 @@ class Integration(unittest.TestCase):
                         relay.shutdown()
                         thread.join(timeout=3)
 
+    def test_cli_retries_stalled_final_output_acknowledgement(self):
+        upstream_port = self.port
+        launcher = self.launcher
+        submitted = threading.Event()
+        first_closed = threading.Event()
+        stop_reply = threading.Event()
+        request = {}
+        attempts = []
+        closed_before_retry = []
+        ack_path = None
+
+        class SlowFinalAck(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                nonlocal ack_path
+                route = "/v1/requests/" + request.get("id", "")
+                first_poll = self.command == "GET" and self.path == route + "/events?after=0"
+                if first_poll:
+                    # Have the helper return the last output and exit code together.
+                    eventually(lambda: launcher.call("GET", route)["state"] == "failed", timeout=3)
+                final_ack = self.command == "GET" and self.path == ack_path
+                if final_ack:
+                    attempts.append(self.path)
+                slow = final_ack and len(attempts) == 1
+                if slow:
+                    # This reply stalls before the final cursor reaches the helper.
+                    status, payload = 200, b" " * 256 + b"{}"
+                else:
+                    if final_ack:
+                        closed_before_retry.append(first_closed.wait(.2))
+                    _, status, payload = forward_to_helper(self, upstream_port)
+                if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                    request.update(json.loads(payload))
+                    submitted.set()
+                if first_poll and status == 200:
+                    events = json.loads(payload)
+                    if events.get("complete") and events["events"]:
+                        ack_path = route + "/events?after=" + str(events["next"])
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if slow:
+                    try:
+                        for byte in payload:
+                            self.wfile.write(bytes([byte]))
+                            if stop_reply.wait(.03):
+                                return
+                    except (BrokenPipeError, ConnectionResetError):
+                        first_closed.set()
+                else:
+                    self.wfile.write(payload)
+
+            do_GET = do_POST = relay
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowFinalAck) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                           "--token-file", self.state / "launcher.token", "run", "--no-tty", "--",
+                           "/usr/bin/python3", "-c", "import sys; print('last output', flush=True); sys.exit(7)"]
+                with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as process:
+                    try:
+                        self.assertTrue(submitted.wait(4), "The helper did not receive the launch")
+                        self.approve(request)
+                        out, err = process.communicate(timeout=4)
+                        self.assertEqual(7, process.returncode, err)
+                        self.assertEqual(b"last output\n", out)
+                        self.assertEqual([ack_path, ack_path], attempts)
+                        self.assertEqual([True], closed_before_retry)
+                    finally:
+                        stop_reply.set()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
+        with self.assertRaisesRegex(APIError, "Output cursor is no longer available"):
+            self.launcher.call("GET", "/v1/requests/" + request["id"] + "/events?after=0")
+
     def test_cli_cancels_an_accepted_launch_before_receiving_its_id(self):
         upstream_port = self.port
         for phase, number in (("submission", signal.SIGINT), ("lookup", signal.SIGTERM)):
