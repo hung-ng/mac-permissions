@@ -11,12 +11,14 @@ func connectionFail(_ text: String) throws -> Never { throw ConnectionFailure.me
 func encodedJSON(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) }
 func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
-func privateData(_ path: String, maximum: Int = 65536) throws -> Data {
+private func readConnectionFile<Value>(_ path: String, maximum: Int = 65536, requirePrivate: Bool,
+                                       use: (Data, Int32, mode_t) throws -> Value) throws -> Value {
     let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { try connectionFail("Cannot open private connection file: \(String(cString: strerror(errno)))") }
     defer { close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
+          !requirePrivate || info.st_mode & 0o077 == 0,
           info.st_size > 0, info.st_size <= maximum else { try connectionFail("Connection files must belong to you, be mode 0600, and be at most \(maximum) bytes") }
     var data = Data(), buffer = [UInt8](repeating: 0, count: 8192)
     while true {
@@ -26,23 +28,15 @@ func privateData(_ path: String, maximum: Int = 65536) throws -> Data {
         if count == 0 { break }; data.append(contentsOf: buffer.prefix(count))
         guard data.count <= maximum else { try connectionFail("Connection file is too large") }
     }
-    return data
+    return try use(data, fd, info.st_mode)
+}
+func privateData(_ path: String, maximum: Int = 65536) throws -> Data {
+    try readConnectionFile(path, maximum: maximum, requirePrivate: true) { data, _, _ in data }
 }
 func privateJSON(_ path: String) throws -> [String: Any] {
     guard let value = try JSONSerialization.jsonObject(with: privateData(path)) as? [String: Any] else { try connectionFail("JSON object required") }
     return value
 }
-func makeImportedFilePrivate(_ path: String) throws {
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-    guard fd >= 0 else { try connectionFail("Cannot open the selected connection file") }
-    defer { close(fd) }
-    var info = stat()
-    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), info.st_size <= 65536 else {
-        try connectionFail("Choose a regular connection file that belongs to you")
-    }
-    guard fchmod(fd, 0o600) == 0 else { try connectionFail("Cannot make the selected connection file private") }
-}
-
 struct ConnectionProfile {
     let endpoint: URL
     let token: String
@@ -52,7 +46,16 @@ struct ConnectionProfile {
     let name: String
     let profileID: String
     init(path: String) throws {
-        try self.init(data: privateData(path))
+        self = try Self.read(path).profile
+    }
+    static func read(_ path: String, forImport: Bool = false) throws -> (data: Data, profile: Self) {
+        try readConnectionFile(path, requirePrivate: !forImport) { data, fd, mode in
+            let profile = try Self(data: data)
+            if forImport, mode & 0o077 != 0, fchmod(fd, 0o600) != 0 {
+                try connectionFail("Cannot make the selected connection file private")
+            }
+            return (data, profile)
+        }
     }
     init(data: Data) throws {
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],

@@ -339,7 +339,9 @@ class NativeConnection(unittest.TestCase):
         bad_pin = self.changed_profile(name="Wrong helper", helperSHA256="0" * 64)
         wrong_role = self.changed_profile(name="Wrong role", ownerToken=(self.state / "launcher.token").read_text().strip())
         malformed = self.changed_profile(version=0)
+        malformed.chmod(0o644)
         valid = self.changed_profile(name="Verified pairing")
+        valid.chmod(0o644)
         original_digest = hashlib.sha256(saved.read_bytes()).hexdigest()
 
         for candidate, error in ((bad_pin, "The helper binary changed"), (wrong_role, "Owner view unavailable"),
@@ -354,12 +356,14 @@ class NativeConnection(unittest.TestCase):
                 self.assertIn(error, snapshot["connectionFileStatus"])
                 self.assertEqual(original_digest, hashlib.sha256(saved.read_bytes()).hexdigest())
 
+        self.assertEqual(0o644, malformed.stat().st_mode & 0o777)
         result = subprocess.run([self.controller, "--smoke", "--profile", valid, "--smoke-saved-profile", saved],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
         self.assertIn("Verified pairing", json.loads(result.stdout)["connectionFileStatus"])
         self.assertEqual(hashlib.sha256(valid.read_bytes()).hexdigest(), hashlib.sha256(saved.read_bytes()).hexdigest())
         self.assertEqual(0o600, saved.stat().st_mode & 0o777)
+        self.assertEqual(0o600, valid.stat().st_mode & 0o777)
 
     def test_21_refreshed_profile_connects_without_restarting_the_bridge(self):
         output = self.folder / "profile refresh"
