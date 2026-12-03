@@ -11,7 +11,8 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
-from mpctl import APIError, Unavailable, acknowledge_output, read_existing_request, recover_submission, run, send_input
+from mpctl import (APIError, Unavailable, acknowledge_output, read_existing_request, recover_submission, run,
+                   send_input, submit_fixture_read)
 
 
 class RunCLI(unittest.TestCase):
@@ -97,6 +98,23 @@ class RunCLI(unittest.TestCase):
                 run(self.client, self.options)
         self.client.submit.assert_called_once()
         self.client.call.assert_called_once_with("GET", self.submission_lookup, timeout=2)
+
+    def test_empty_fixture_request_id_recovers_the_accepted_read(self):
+        accepted = {"id": "test-request", "submissionID": self.submission_id}
+        self.client.call.side_effect = [{"id": ""}, accepted]
+        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(accepted, submit_fixture_read(self.client, "/fixture/probe.txt"))
+        self.assertEqual([
+            mock.call("POST", "/v1/requests", {"operation": "read-fixture", "path": "/fixture/probe.txt",
+                                               "submissionID": self.submission_id}),
+            mock.call("GET", self.submission_lookup, timeout=2),
+        ], self.client.call.call_args_list)
+
+    def test_submission_lookup_rejects_an_empty_request_id(self):
+        self.client.call.return_value = {"id": "", "submissionID": self.submission_id}
+        with self.assertRaisesRegex(APIError, "did not return the matching submission"):
+            recover_submission(self.client, self.submission_id)
 
     def test_interrupt_during_submission_cancels_the_recovered_request(self):
         previous = signal.getsignal(signal.SIGINT)

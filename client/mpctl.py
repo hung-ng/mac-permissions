@@ -64,6 +64,11 @@ def read_existing_request(client, path, *, interrupted=None, deadline=None):
                                    interrupted=interrupted, deadline=deadline)
 
 
+def has_request_id(request):
+    request_id = request.get("id")
+    return isinstance(request_id, str) and bool(request_id)
+
+
 def recover_submission(client, submission_id):
     path = "/v1/requests?submissionID=" + submission_id
     deadline = time.monotonic() + RECONNECT_WINDOW
@@ -82,7 +87,7 @@ def recover_submission(client, submission_id):
             if error.status == 409 and str(error) == "Unknown submission":
                 raise Unavailable(str(error), error.status) from error
             raise
-        if request.get("submissionID") != submission_id or not isinstance(request.get("id"), str):
+        if request.get("submissionID") != submission_id or not has_request_id(request):
             raise APIError("The helper did not return the matching submission.")
         return request
 
@@ -141,7 +146,7 @@ def submit_fixture_read(client, path):
     try:
         request = client.call("POST", "/v1/requests",
                               dict(operation="read-fixture", path=path, submissionID=submission_id))
-        if not isinstance(request.get("id"), str):
+        if not has_request_id(request):
             raise InvalidResponse("The helper did not return a request ID.")
         return request
     except APIError as error:
@@ -326,7 +331,7 @@ def run(client, options):
                     return 128 + cancel_signal
                 candidate = client.submit(os.path.abspath(executable), command[1:], os.path.abspath(options.cwd),
                                           dict(os.environ), terminal, **extra)
-                if not isinstance(candidate.get("id"), str):
+                if not has_request_id(candidate):
                     raise InvalidResponse("The helper did not return a request ID.")
                 request = candidate
             finally:
