@@ -1,6 +1,7 @@
 """Small client for session services. The helper owns execution and consent evidence."""
 import json
 import http.client
+import ipaddress
 import os
 import pathlib
 import stat
@@ -17,6 +18,10 @@ class APIError(RuntimeError):
 
 class Unavailable(APIError):
     pass
+
+
+def has_invalid_url_text(value, delimiters):
+    return any(char in delimiters or char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
 
 
 def credential(path):
@@ -36,19 +41,26 @@ def credential(path):
 class Client:
     def __init__(self, endpoint, token_file):
         origin_error = "Endpoint must be an HTTP or HTTPS origin without credentials, a path, query, or fragment"
-        if any(char in "?#\\" or char.isspace() or ord(char) < 32 or ord(char) == 127 for char in endpoint):
+        if has_invalid_url_text(endpoint, "?#\\"):
             raise APIError(origin_error)
         try:
             parsed = urllib.parse.urlsplit(endpoint)
             port = parsed.port
+            host = urllib.parse.unquote(parsed.hostname or "", errors="strict")
+            if "[" in parsed.netloc:
+                ipaddress.IPv6Address(host)
         except ValueError as error:
             raise APIError(origin_error) from error
         authority = parsed.netloc
+        if has_invalid_url_text(host, "/?#\\@[]"):
+            raise APIError(origin_error)
         if "[" in authority:
             suffix = authority.partition("]")[2]
             if not authority.startswith("[") or (suffix and not suffix.startswith(":")):
                 raise APIError(origin_error)
-        if (parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0
+        elif ":" in host or "%" in host:
+            raise APIError(origin_error)
+        if (parsed.scheme not in ("http", "https") or not host or port == 0
                 or parsed.username is not None or parsed.path not in ("", "/") or authority.endswith(":")):
             raise APIError(origin_error)
         if parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost"):
