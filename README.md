@@ -74,10 +74,11 @@ For distribution, use a Developer ID Application identity and an appropriate not
 
 ```sh
 make test
+make helper-test
 make connection-test
 ```
 
-`make test` runs the full suite. `make connection-test` runs only the native controller and bridge suite. Both build ad-hoc signed test apps under `.build/tests`, so the apps and their privacy grants under `build/` are left alone.
+`make test` runs the full suite on macOS 15 and later. On macOS 13 and 14, it runs the helper and Python tests. Use `make helper-test` to run that subset on any supported macOS version, or `make connection-test` to run the native controller and bridge suite on macOS 15 and later. The test targets use ad-hoc signed apps under `.build/tests` and can run alongside an existing installation.
 
 ## Security and scope
 

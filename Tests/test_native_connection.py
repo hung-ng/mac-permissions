@@ -35,6 +35,7 @@ def wait_for(callback):
     raise AssertionError("Timed out")
 
 
+@unittest.skipIf(os.environ.get("MAC_PERMISSIONS_HELPER_TESTS_ONLY") == "1", "Run the full suite for native connection tests")
 class NativeConnection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
