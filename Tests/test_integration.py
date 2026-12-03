@@ -229,6 +229,42 @@ class Integration(unittest.TestCase):
         self.assertEqual(b"", err); self.assertEqual(0, result["exitCode"])
         self.assertEqual(result["ancestry"][0]["ppid"], self.helper.pid)
 
+    def test_pty_resize_keeps_the_session_responsive_during_blocked_input(self):
+        tool = (
+            "import os, signal, tty\n"
+            "def resized(_signum, _frame):\n"
+            "    size = os.get_terminal_size(0)\n"
+            "    print(f'{size.lines}x{size.columns}', flush=True)\n"
+            "tty.setraw(0)\n"
+            "signal.signal(signal.SIGWINCH, resized)\n"
+            "signal.alarm(6)\n"
+            "print('ready', flush=True)\n"
+            "while True: signal.pause()\n"
+        )
+        request = self.submit(["-c", tool], tty=True)
+        route = "/v1/requests/" + request["id"]
+        self.approve(request)
+
+        def saw_output(marker):
+            events = self.launcher.call("GET", route + "/events?after=0", timeout=1)["events"]
+            return marker in b"".join(base64.b64decode(event["data"]) for event in events)
+
+        eventually(lambda: saw_output(b"ready"), timeout=3)
+        # A tool can stop reading while it prepares its next output. The PTY keeps the input frame pending.
+        frame = dict(data=base64.b64encode(b"x" * 65536).decode(), eof=False)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            sending = pool.submit(self.launcher.call, "POST", route + "/input", frame, timeout=7)
+            with self.assertRaises(concurrent.futures.TimeoutError):
+                sending.result(timeout=.25)
+            resized = self.launcher.call("POST", route + "/resize", dict(rows=40, cols=120), timeout=1)
+            self.assertEqual({"ok": True}, resized)
+            eventually(lambda: saw_output(b"40x120"), timeout=2)
+            self.assertFalse(sending.done())
+            self.assertEqual({"ok": True}, self.launcher.call("POST", route + "/cancel", {}, timeout=1))
+        out, _, result = self.output(request)
+        self.assertIn(b"ready", out)
+        self.assertEqual(143, result["exitCode"])
+
     def test_input_sequences_acknowledge_only_the_same_frame(self):
         request = self.submit(["-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"])
         self.approve(request)

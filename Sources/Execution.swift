@@ -15,7 +15,7 @@ final class Session {
     let pid: Int32
     let tty: Bool
     var input: Int32
-    let output: Int32
+    private var output: Int32
     var events: [[String: Any]] = []
     var next = 0
     var exitCode: Int?
@@ -52,7 +52,17 @@ final class Session {
         for (fd, stream) in [(stdoutFD, "stdout"), (stderrFD, "stderr")] where fd >= 0 {
             group.enter()
             DispatchQueue.global().async { [self] in
-                defer { close(fd); group.leave() }
+                defer {
+                    if stream == "stdout" {
+                        lock.lock()
+                        close(fd)
+                        output = -1
+                        lock.unlock()
+                    } else {
+                        close(fd)
+                    }
+                    group.leave()
+                }
                 var buffer = [UInt8](repeating: 0, count: 32768)
                 while true {
                     let count = read(fd, &buffer, buffer.count)
@@ -188,8 +198,9 @@ final class Session {
     }
     func resize(rows: Int, cols: Int) throws {
         guard tty, rows > 0, cols > 0, rows <= 1000, cols <= 1000 else { try fail("Invalid terminal size") }
-        inputLock.lock(); defer { inputLock.unlock() }
-        guard input >= 0, mp_resize(input, Int32(rows), Int32(cols)) == 0 else { try fail("Terminal is closed") }
+        // The output descriptor is also a PTY master and stays usable while an input write waits.
+        lock.lock(); defer { lock.unlock() }
+        guard output >= 0, mp_resize(output, Int32(rows), Int32(cols)) == 0 else { try fail("Terminal is closed") }
         kill(-pid, SIGWINCH)
     }
 }
