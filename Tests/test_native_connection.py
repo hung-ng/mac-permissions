@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import http.client
+import http.server
 import importlib.util
 import json
 import os
@@ -210,6 +211,107 @@ class NativeConnection(unittest.TestCase):
         self.assertTrue(value["connected"]);self.assertEqual("succeeded",value["result"]);self.assertEqual(0,value["errno"])
         request=value["request"]
         self.assertEqual("succeeded",request["state"]);self.assertEqual(0,request["result"]["errno"])
+
+    def test_self_test_recovers_only_a_recorded_probe_approval(self):
+        traffic = []
+        approval_route = None
+        behavior = None
+        upstream_port = self.helper_port
+
+        class ApprovalRelay(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                nonlocal approval_route
+                traffic.append((self.command, self.path))
+                if self.path.endswith("/approve"):
+                    approval_route = self.path
+                    if behavior == "pending":
+                        self.send_json(503, b'{"error":"Approval response unavailable"}')
+                        return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length else None
+                helper = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=5)
+                try:
+                    helper.request(self.command, self.path, body, {
+                        "Authorization": self.headers["Authorization"], "Content-Type": "application/json",
+                    })
+                    response = helper.getresponse()
+                    status, payload = response.status, response.read()
+                finally:
+                    helper.close()
+                if self.path.endswith("/approve") and status == 200:
+                    self.close_connection = True
+                    return
+                if behavior == "changed helper" and approval_route and self.path == "/v1/status":
+                    value = json.loads(payload)
+                    value["helper"]["sha256"] = "0" * 64
+                    payload = json.dumps(value).encode()
+                self.send_json(status, payload)
+
+            def send_json(self, status, data):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = relay
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ApprovalRelay) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                bridge_port = port()
+                value = dict(json.loads(self.config.read_text()), port=bridge_port, helperPort=relay.server_port)
+                config = self.folder / "approval-relay.json"
+                config.write_text(json.dumps(value))
+                config.chmod(0o600)
+                profile = self.changed_profile(endpoint=f"https://127.0.0.1:{bridge_port}")
+                command = [*self.bridge_command[:-1], str(config)]
+                with subprocess.Popen(command, stdout=self.log, stderr=self.log) as bridge:
+                    try:
+                        def listening():
+                            try:
+                                with socket.create_connection(("127.0.0.1", bridge_port), timeout=.2):
+                                    return True
+                            except OSError:
+                                return False
+                        wait_for(listening)
+                        for behavior, path in (("recorded", self.folder), ("pending", self.folder),
+                                               ("blocked", self.folder / "missing"), ("changed helper", self.folder)):
+                            with self.subTest(behavior=behavior):
+                                traffic.clear()
+                                approval_route = None
+                                checked = subprocess.run([self.controller, "--self-test", "--profile", profile,
+                                                          "--self-test-path", path],
+                                                         capture_output=True, text=True, timeout=20)
+                                self.assertIsNotNone(approval_route, checked.stderr)
+                                request_route = approval_route.rsplit("/", 1)[0]
+                                self.assertEqual(1, traffic.count(("POST", approval_route)))
+                                self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                                index = traffic.index(("POST", approval_route))
+                                self.assertEqual([("GET", "/v1/status")], traffic[index + 1:index + 2], checked.stderr)
+                                actual = self.owner.call("GET", request_route)
+                                if behavior == "changed helper":
+                                    self.assertEqual(1, checked.returncode)
+                                    self.assertIn("The helper binary changed", checked.stderr)
+                                    self.assertEqual([("GET", "/v1/status")], traffic[index + 1:])
+                                elif behavior == "pending":
+                                    self.assertEqual(1, checked.returncode)
+                                    self.assertIn("Approval response unavailable", checked.stderr)
+                                    self.assertEqual("pending", actual["state"])
+                                    self.assertIn(("GET", request_route), traffic[index + 1:])
+                                else:
+                                    self.assertEqual(int(behavior == "blocked"), checked.returncode, checked.stderr)
+                                    result = json.loads(checked.stdout)
+                                    self.assertEqual(actual, result["request"])
+                                    self.assertEqual(2 if behavior == "blocked" else 0, result["errno"])
+                    finally:
+                        self.stop_app(bridge)
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
 
     def test_12_transport_does_not_proxy_arbitrary_urls(self):
         for target in ("https://attacker.invalid/", "//attacker.invalid/", "/outside-helper"):
