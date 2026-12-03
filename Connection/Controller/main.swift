@@ -47,7 +47,7 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         menu.addItem(item); menu.setSubmenu(appMenu, for: item); NSApplication.shared.mainMenu = menu
         window.center(); window.makeKeyAndOrderFront(nil)
         if !args.contains("--smoke") { NSApplication.shared.activate(ignoringOtherApps: true) }
-        let importPath = option("--profile") ?? pendingProfile
+        let importPath = pendingProfile ?? option("--profile")
         let hasSavedProfile = FileManager.default.fileExists(atPath: saved.path)
         if hasSavedProfile, importPath == nil || saveImportedProfiles {
             do { try importProfile(saved.path, persist: false) }
@@ -59,7 +59,13 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         } else if !hasSavedProfile {
             showSetup("Open the private connection file from your mini. Tailscale must be connected on both Macs.")
         }
-        if args.contains("--smoke") { DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [self] in smoke() } }
+        if args.contains("--smoke") {
+            if let path = option("--smoke-replacement-profile") {
+                do { try importProfile(path, persist: saveImportedProfiles) }
+                catch { showImportError(error) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [self] in smoke() }
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -89,12 +95,19 @@ final class Controller: NSObject, NSApplicationDelegate, WKScriptMessageHandlerW
         client = nil
         profileToSave = nil
         connected = false; caption?.stringValue = text
+        caption?.toolTip = text
         let page = "<!doctype html><html><meta name='viewport' content='width=device-width'><style>body{font:17px system-ui;background:#141819;color:#edf0e9;padding:48px;line-height:1.7}h1{font-size:32px}p{max-width:650px}</style><h1>Connect to your Mac mini</h1><p>Use Open connection file to import the private file from the mini. The app verifies the mini's TLS certificate and the approved helper binary before it allows actions.</p><p>Keep Tailscale connected on both Macs. You do not need Python, SSH, or Full Disk Access on this MacBook.</p></html>"
         web?.loadHTMLString(page, baseURL: nil)
     }
     func importProfile(_ path: String, persist: Bool) throws {
         replacementClient?.close()
         replacementClient = nil
+        if profileToSave != nil {
+            client?.close()
+            client = nil
+            connected = false
+            profileToSave = nil
+        }
         if persist { try makeImportedFilePrivate(path) }
         let data = try privateData(path)
         let profile = try ConnectionProfile(data: data)
