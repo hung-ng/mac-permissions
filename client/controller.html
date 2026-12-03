@@ -20,6 +20,7 @@ let connected = false;
 let refreshing;
 const pendingActions = new Set();
 const actionFailures = new Map();
+const pendingActionLookups = new Set();
 const recordedActionStates = {
     approve: ['running', 'succeeded', 'failed', 'blocked'],
     deny: ['denied'],
@@ -31,7 +32,7 @@ let nextHistoryCursor = null;
 const $=s=>document.querySelector(s), el=(tag,text)=>{let node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node};
 async function api(path,body){if(window.nativeController){return await window.webkit.messageHandlers.nativeAPI.postMessage(body===undefined?{path}:{path,body})}let r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});let value=await r.json();if(!r.ok){let e=Error(value.error||r.statusText);e.status=r.status;throw e}return value}
 function detail(parent,label,value){let d=el('details'),s=el('summary',label),p=el('pre',typeof value==='string'?value:JSON.stringify(value,null,2));d.append(s,p);parent.append(d)}
-async function performAction(button, path, body) {
+async function performAction(button, path, body, previousAttemptTime) {
     const actionKey = button.dataset.actionKey;
     if (!connected || pendingActions.has(actionKey)) return;
     pendingActions.add(actionKey);
@@ -42,7 +43,7 @@ async function performAction(button, path, body) {
             await api(path, body);
             if (path === 'probe') historyCursor = null;
         } catch (error) {
-            actionFailures.set(actionKey, {request: path === 'action' ? body : undefined, message: error.message});
+            actionFailures.set(actionKey, {request: path === 'action' ? body : undefined, previousAttemptTime, message: error.message});
         }
         await refresh(false, actionKey);
     } finally {
@@ -50,7 +51,7 @@ async function performAction(button, path, body) {
         updateActionControls();
     }
 }
-function action(parent,label,type,r){let b=el('button',label);b.dataset.actionKey=r.id;if(type==='approve')b.className='primary';b.onclick=()=>performAction(b,'action',{id:r.id,fingerprint:r.fingerprint,action:type});parent.append(b)}
+function action(parent,label,type,r){let b=el('button',label);b.dataset.actionKey=r.id;if(type==='approve')b.className='primary';b.onclick=()=>performAction(b,'action',{id:r.id,fingerprint:r.fingerprint,action:type},r.result?.time);parent.append(b)}
 function renderLaunch(a, s) {
     const argv = [s.argv0 ?? s.tool.path, ...s.args];
     const terminal = s.tty ? 'PTY, stdout and stderr merged' : 'pipes, separate stdout and stderr';
@@ -88,9 +89,43 @@ function updateConnection(available) {
     updateActionControls();
 }
 function isActionRecorded(item) {
-    const request = actionFailures.get(item.id)?.request;
-    return request && item.id === request.id && item.fingerprint === request.fingerprint &&
-        recordedActionStates[request.action]?.includes(item.state);
+    const failure = actionFailures.get(item.id);
+    const request = failure?.request;
+    if (!request || item.id !== request.id || item.fingerprint !== request.fingerprint) return false;
+    if (request.action === 'retry' && item.state === 'blocked') {
+        const previous = failure.previousAttemptTime;
+        const current = item.result?.time;
+        return Number.isFinite(previous) && previous > 0 && Number.isFinite(current) && current > previous;
+    }
+    return recordedActionStates[request.action]?.includes(item.state);
+}
+function updateActionWarning() {
+    const message = Array.from(actionFailures.values()).at(-1)?.message ?? '';
+    const error = $('#error');
+    if (error.textContent !== message) error.textContent = message;
+}
+async function lookUpAction(id, failure) {
+    pendingActionLookups.add(failure);
+    try {
+        const item = await api('requests/' + encodeURIComponent(id));
+        if (item.id === id && actionFailures.get(id) === failure && isActionRecorded(item)) {
+            actionFailures.delete(id);
+            if (connected) updateActionWarning();
+        }
+    } catch {
+        // A later refresh can check the outcome again.
+    } finally {
+        pendingActionLookups.delete(failure);
+    }
+}
+function checkOffPageActions(pageRequests) {
+    if (!actionFailures.size) return;
+    const visibleIds = new Set(pageRequests.map(request => request.id));
+    for (const [id, failure] of actionFailures) {
+        if (failure.request && !visibleIds.has(id) && !pendingActionLookups.has(failure)) {
+            void lookUpAction(id, failure);
+        }
+    }
 }
 function updateActionControls() {
     for (const button of document.querySelectorAll('button[data-action-key]')) {
@@ -141,7 +176,6 @@ async function updateSnapshot(automatic, actionKey) {
             $('#request-history').hidden = !historyCursor && !nextHistoryCursor;
             $('#newest-requests').hidden = !historyCursor;
             $('#older-requests').hidden = !nextHistoryCursor;
-            for (const id of recorded) actionFailures.delete(id);
         } else {
             for (const row of previousRows) {
                 const id = row.dataset.requestId;
@@ -149,13 +183,12 @@ async function updateSnapshot(automatic, actionKey) {
                 const request = page.requests.find(item => item.id === id);
                 if (request) row.replaceWith(renderRequest(request, row));
                 else row.remove();
-                if (recorded.has(id)) actionFailures.delete(id);
             }
         }
-        const message = Array.from(actionFailures.values()).at(-1)?.message ?? '';
-        const error = $('#error');
-        if (error.textContent !== message) error.textContent = message;
+        for (const id of recorded) actionFailures.delete(id);
+        updateActionWarning();
         updateConnection(true);
+        checkOffPageActions(page.requests);
     }catch(e){
         updateConnection(false);
         $('#error').textContent=e.message;

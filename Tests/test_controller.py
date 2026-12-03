@@ -24,15 +24,26 @@ class ControllerBoundary(unittest.TestCase):
                 page=urllib.request.urlopen(origin+'/').read().decode()
                 self.assertNotIn(key,page)
                 self.assertNotIn('a'*64,page)
-                for headers,code in [({},401),({'Authorization':'Bearer '+key,'Origin':'https://attacker.invalid'},403),({'Authorization':'Bearer '+key,'Host':'attacker.invalid'},403)]:
-                    request=urllib.request.Request(origin+'/api/status',headers=headers)
-                    with self.assertRaises(urllib.error.HTTPError) as error:
-                        urllib.request.urlopen(request,timeout=5)
-                    self.assertEqual(code,error.exception.code)
+                auth = {"Authorization": "Bearer " + key}
+                request_path = "/api/requests/00000000-0000-4000-8000-000000000000"
+                rejected_headers = [({}, 401), ({**auth, "Origin": "https://attacker.invalid"}, 403),
+                                    ({**auth, "Host": "attacker.invalid"}, 403)]
+                for path in ("/api/status", request_path):
+                    for headers, code in rejected_headers:
+                        with self.subTest(path=path, code=code):
+                            request = urllib.request.Request(origin + path, headers=headers)
+                            with self.assertRaises(urllib.error.HTTPError) as error:
+                                urllib.request.urlopen(request, timeout=5)
+                            self.assertEqual(code, error.exception.code)
+                request = urllib.request.Request(origin + "/api/requests/" + "0" * 36, headers=auth)
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(request, timeout=5)
+                self.assertEqual(409, error.exception.code)
+                self.assertEqual({"error": "Invalid request"}, json.load(error.exception))
                 for value in ([], None, "action"):
                     with self.subTest(invalid_body=value):
                         request = urllib.request.Request(origin + "/api/action", data=json.dumps(value).encode(),
-                                                         headers={"Authorization": "Bearer " + key})
+                                                         headers=auth)
                         with self.assertRaises(urllib.error.HTTPError) as error:
                             urllib.request.urlopen(request, timeout=5)
                         self.assertEqual(409, error.exception.code)

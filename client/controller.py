@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import pathlib
+import re
 import secrets
 import threading
 import urllib.parse
@@ -11,6 +12,12 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from api import APIError, Client, default_token
+
+
+def request_route(request_id):
+    if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", request_id):
+        raise APIError("Invalid request")
+    return "/v1/requests/" + request_id
 
 
 def serve(endpoint, token_file, port=43188, open_browser=False):
@@ -53,6 +60,8 @@ def serve(endpoint, token_file, port=43188, open_browser=False):
                     if path == "/api/requests" and target.query:
                         route += "?" + target.query
                     result = client.call("GET", route)
+                elif method == "GET" and path.startswith("/api/requests/") and not target.query:
+                    result = client.call("GET", request_route(path.removeprefix("/api/requests/")))
                 elif method == "POST" and path == "/api/action":
                     length = int(self.headers.get("Content-Length", "0"))
                     if length <= 0 or length > 4096 or self.headers.get("Transfer-Encoding"):
@@ -63,10 +72,8 @@ def serve(endpoint, token_file, port=43188, open_browser=False):
                     action = body.get("action")
                     if action not in ("approve", "deny", "retry", "cancel"):
                         raise APIError("Unsupported action")
-                    request_id = body.get("id", "")
-                    if len(request_id) != 36 or any(c not in "0123456789abcdef-" for c in request_id):
-                        raise APIError("Invalid request")
-                    result = client.call("POST", "/v1/requests/" + request_id + "/" + action, dict(fingerprint=body.get("fingerprint")))
+                    route = request_route(body.get("id"))
+                    result = client.call("POST", route + "/" + action, dict(fingerprint=body.get("fingerprint")))
                 elif method == "POST" and path == "/api/probe":
                     # Fixed metadata-only path; the browser cannot submit arbitrary commands.
                     status = client.call("GET", "/v1/status")
