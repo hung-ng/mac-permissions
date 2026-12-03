@@ -18,6 +18,7 @@ from functools import partial
 from api import APIError, InvalidResponse, Unavailable, Client, RequestAbort, default_token
 
 RECONNECT_WINDOW = 10
+RESIZE_REPLY_TIMEOUT = 1
 REQUEST_ACTION_STATES = {
     "approve": (("pending",), ("running", "succeeded", "blocked", "failed")),
     "deny": (("pending", "blocked"), ("denied",)),
@@ -435,6 +436,35 @@ class LaunchCancellation:
         self._queued.put(None)
 
 
+class TerminalResize:
+    def __init__(self, client, route):
+        self._updates = queue.SimpleQueue()
+        self._pending = False
+        self._closed = False
+        threading.Thread(target=partial(self._send_updates, client, route + "/resize"),
+                         name="mpctl-resize", daemon=True).start()
+
+    def request(self, _signum, _frame):
+        if not self._pending:
+            self._pending = True
+            self._updates.put(True)
+
+    def _send_updates(self, client, path):
+        while self._updates.get() and not self._closed:
+            # Read the current size after clearing the pending update so a newer signal can queue one more.
+            self._pending = False
+            size = shutil.get_terminal_size((80, 24))
+            post = partial(client.call, "POST", path, dict(rows=size.lines, cols=size.columns))
+            try:
+                bounded_http_request(post, timeout=RESIZE_REPLY_TIMEOUT)
+            except APIError:
+                pass
+
+    def close(self):
+        self._closed = True
+        self._updates.put(False)
+
+
 def run(client, options):
     command = options.command
     if command and command[0] == "--":
@@ -467,6 +497,7 @@ def run(client, options):
     interrupted = threading.Event()
     previous = {}
     saved_terminal = None
+    terminal_resize = None
     input_stop = threading.Event()
     input_interrupted = threading.Event()
 
@@ -532,13 +563,6 @@ def run(client, options):
                 poll_outcome.put(poll_wakeup)
         elif submitting and first_signal:
             raise SubmissionInterrupted()
-
-    def resize(_signum=None, _frame=None):
-        size = shutil.get_terminal_size((80, 24))
-        try:
-            client.call("POST", route + "/resize", dict(rows=size.lines, cols=size.columns))
-        except APIError:
-            pass
 
     def feed():
         sequence = 0 if value.get("sequencedInput") is True else None
@@ -609,7 +633,8 @@ def run(client, options):
                 saved_terminal = termios.tcgetattr(sys.stdin.fileno())
                 tty.setraw(sys.stdin.fileno())
             if terminal:
-                previous[signal.SIGWINCH] = signal.signal(signal.SIGWINCH, resize)
+                terminal_resize = TerminalResize(client, route)
+                previous[signal.SIGWINCH] = signal.signal(signal.SIGWINCH, terminal_resize.request)
             threading.Thread(target=feed, daemon=True).start()
         cursor = 0
         while True:
@@ -647,6 +672,8 @@ def run(client, options):
                 signal.signal(number, handler)
             if cancellation is not None:
                 cancellation.close()
+            if terminal_resize is not None:
+                terminal_resize.close()
 
 
 def main():

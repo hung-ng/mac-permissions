@@ -1,6 +1,7 @@
 import base64
 import concurrent.futures
 import errno
+import fcntl
 import http.client
 import http.server
 import json
@@ -10,11 +11,14 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import tty
 import unittest
 import urllib.error
 import urllib.request
@@ -869,6 +873,122 @@ class Integration(unittest.TestCase):
                     process.kill()
                     process.wait(5)
                 raise
+
+    def test_cli_keeps_streaming_when_terminal_resize_reply_stalls(self):
+        upstream_port = self.port
+        request = {}
+        launch_received = threading.Event()
+        first_resize = threading.Event()
+        first_reply_closed = threading.Event()
+        stop_reply = threading.Event()
+        sizes = []
+
+        class SlowResize(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                body, status, payload = forward_to_helper(self, upstream_port)
+                if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                    request.update(json.loads(payload))
+                    launch_received.set()
+                resize = self.command == "POST" and self.path == "/v1/requests/" + request.get("id", "") + "/resize"
+                if resize:
+                    sizes.append(json.loads(body))
+                slow = resize and status == 200 and len(sizes) == 1
+                if slow:
+                    payload = b" " * 256 + payload
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if slow:
+                    first_resize.set()
+                    try:
+                        for byte in payload:
+                            self.wfile.write(bytes([byte]))
+                            if stop_reply.wait(.03):
+                                return
+                    except (BrokenPipeError, ConnectionResetError):
+                        first_reply_closed.set()
+                else:
+                    self.wfile.write(payload)
+
+            do_GET = do_POST = relay
+
+        master, terminal = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        tty.setraw(terminal)
+        output = bytearray()
+
+        def set_size(rows, cols):
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+        def read_until(marker, timeout):
+            deadline = time.monotonic() + timeout
+            while marker not in output:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                    self.fail(f"The CLI did not stream {marker!r}. Received {bytes(output)!r}")
+                output.extend(os.read(master, 4096))
+
+        tool = (
+            "import os, pathlib, signal, sys, time\n"
+            "signal.alarm(12)\n"
+            "release = pathlib.Path(sys.argv[1])\n"
+            "last = None\n"
+            "while not release.exists():\n"
+            "    size = os.get_terminal_size(0)\n"
+            "    if size != last:\n"
+            "        print(f'{size.lines}x{size.columns}', flush=True)\n"
+            "        last = size\n"
+            "    time.sleep(.01)\n"
+            "print('finished', flush=True)\n"
+            "sys.exit(7)\n"
+        )
+        release = pathlib.Path(self.temp.name) / "finish-after-stalled-resize"
+        env = dict(os.environ)
+        env.pop("LINES", None)
+        env.pop("COLUMNS", None)
+        set_size(25, 90)
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowResize) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                           "--token-file", self.state / "launcher.token", "run", "--tty", "--",
+                           "/usr/bin/python3", "-c", tool, release]
+                with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=terminal,
+                                      stderr=subprocess.PIPE) as process:
+                    try:
+                        self.assertTrue(launch_received.wait(4), "The helper did not receive the launch")
+                        self.approve(request)
+                        read_until(b"25x90", 4)
+                        set_size(40, 120)
+                        process.send_signal(signal.SIGWINCH)
+                        self.assertTrue(first_resize.wait(3), "The helper did not resize the terminal")
+                        read_until(b"40x120", .6)
+                        self.assertFalse(first_reply_closed.is_set())
+                        for rows, cols in [(41, 130), (42, 138), (43, 144)]:
+                            set_size(rows, cols)
+                            process.send_signal(signal.SIGWINCH)
+                        self.assertTrue(first_reply_closed.wait(3), "The CLI left the stalled resize connection open")
+                        read_until(b"43x144", 3)
+                        release.touch()
+                        read_until(b"finished", 3)
+                        _, err = process.communicate(timeout=3)
+                        self.assertEqual(7, process.returncode, err)
+                    finally:
+                        stop_reply.set()
+                        release.touch()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
+        self.assertEqual([{"rows": 40, "cols": 120}, {"rows": 43, "cols": 144}], sizes)
 
     def test_cli_recovers_submissions_when_replies_stay_open(self):
         upstream_port = self.port

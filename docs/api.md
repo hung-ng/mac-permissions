@@ -41,7 +41,7 @@ The request ID is also the session ID.
 
 - `POST /v1/requests/{id}/input` accepts `{"data":"base64 bytes","eof":false}`. Frames are at most 64 KiB. Pipe EOF closes stdin. PTY EOF sends EOT.
 - `GET /v1/requests/{id}/events?after=0` returns sequenced base64 stdout/stderr chunks and the next cursor. Start at 0 and pass the returned `next` value on the following poll. That acknowledges earlier chunks. Poll with the final cursor after consuming the last batch, including when that batch reports completion. `mpctl run` attempts this automatically and preserves the command result if the acknowledgement fails. There is one output consumer per session.
-- `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY.
+- `POST /v1/requests/{id}/resize` accepts `{"rows":40,"cols":120}` for a PTY. `mpctl run` keeps streaming while a resize is in flight. It closes the resize connection if the reply takes more than one second and sends the latest size if more changes arrived.
 - `POST /v1/requests/{id}/cancel` cancels pending or blocked requests and sends SIGTERM to running tools' process groups, followed by SIGKILL after two seconds if needed. A repeated or late cancellation returns `{"ok":true}` and preserves the recorded outcome.
 
 When interrupted, `mpctl run` sends cancellation even while a poll or an output write is blocked. It gives each cancellation reply five seconds and closes the connection at the deadline. If both attempts have uncertain replies, it reads the same request to check whether it was cancelled or the tool already exited. The CLI still drains the tool's remaining output and returns its exit code.
