@@ -54,6 +54,8 @@ def serve(endpoint, token_file, port=43188, open_browser=False):
                     if length <= 0 or length > 4096 or self.headers.get("Transfer-Encoding"):
                         raise APIError("Invalid action body")
                     body = json.loads(self.rfile.read(length))
+                    if not isinstance(body, dict):
+                        raise APIError("Action body must be a JSON object")
                     action = body.get("action")
                     if action not in ("approve", "deny", "retry", "cancel"):
                         raise APIError("Unsupported action")

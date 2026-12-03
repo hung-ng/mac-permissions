@@ -1,0 +1,51 @@
+import io
+import pathlib
+import sys
+import unittest
+import urllib.error
+from unittest import mock
+
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
+from api import APIError, Client
+
+
+class ClientInput(unittest.TestCase):
+    def test_only_accepts_an_origin_before_reading_the_token(self):
+        invalid = (
+            "https://localhost/?tab=recent",
+            "https://localhost/#section",
+            "https://localhost?",
+            "https://@localhost",
+            "http://localhost:broken",
+        )
+        with mock.patch("api.credential", return_value="a" * 64) as credential:
+            for endpoint in invalid:
+                with self.subTest(endpoint=endpoint), self.assertRaisesRegex(APIError, "HTTP or HTTPS origin"):
+                    Client(endpoint, "unused")
+            credential.assert_not_called()
+
+    def test_normalizes_a_trailing_slash(self):
+        with mock.patch("api.credential", return_value="a" * 64):
+            client = Client("http://127.0.0.1:43187/", "unused")
+        self.assertEqual("http://127.0.0.1:43187", client.endpoint)
+
+
+class ClientResponse(unittest.TestCase):
+    def setUp(self):
+        with mock.patch("api.credential", return_value="a" * 64):
+            self.client = Client("http://127.0.0.1:43187", "unused")
+
+    def test_uses_api_error_for_malformed_success_body(self):
+        for body in (b"[]", b"not JSON"):
+            with self.subTest(body=body):
+                with mock.patch.object(self.client.opener, "open", return_value=io.BytesIO(body)):
+                    with self.assertRaisesRegex(APIError, "invalid JSON response"):
+                        self.client.call("GET", "/v1/status")
+
+    def test_keeps_http_status_for_non_object_error_body(self):
+        error = urllib.error.HTTPError(self.client.endpoint + "/v1/status", 409, "Rejected", {}, io.BytesIO(b"[]"))
+        with mock.patch.object(self.client.opener, "open", side_effect=error):
+            with self.assertRaisesRegex(APIError, "HTTP Error 409") as failure:
+                self.client.call("GET", "/v1/status")
+        self.assertEqual(409, failure.exception.status)
