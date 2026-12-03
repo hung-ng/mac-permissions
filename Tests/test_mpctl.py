@@ -13,8 +13,8 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
-from mpctl import (APIError, Unavailable, acknowledge_output, bounded_request, perform_request_action, read_existing_request,
-                   recover_submission, run, send_input, submit_fixture_read)
+from mpctl import (APIError, RequestSubmission, Unavailable, acknowledge_output, bounded_request, perform_request_action,
+                   read_existing_request, read_fixture, recover_submission, run, send_input, submit_fixture_read)
 
 
 class RequestActions(unittest.TestCase):
@@ -185,7 +185,7 @@ class RunCLI(unittest.TestCase):
         self.client.submit.assert_called_once()
         self.assertEqual(self.submission_id, self.client.submit.call_args.kwargs["submissionID"])
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route + "/events?after=0", abort=mock.ANY, timeout=mock.ANY),
         ])
@@ -198,19 +198,68 @@ class RunCLI(unittest.TestCase):
             with self.assertRaisesRegex(Unavailable, "Could not confirm launch submission"):
                 run(self.client, self.options)
         self.client.submit.assert_called_once()
-        self.client.call.assert_called_once_with("GET", self.submission_lookup, timeout=2)
+        self.client.call.assert_called_once_with("GET", self.submission_lookup, abort=mock.ANY, timeout=2)
 
     def test_empty_fixture_request_id_recovers_the_accepted_read(self):
         accepted = {"id": "test-request", "submissionID": self.submission_id}
         self.client.call.side_effect = [{"id": ""}, accepted]
         with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
                 mock.patch.object(sys, "stderr", io.StringIO()):
-            self.assertEqual(accepted, submit_fixture_read(self.client, "/fixture/probe.txt"))
+            submission = RequestSubmission(threading.Event())
+            self.assertEqual(accepted, submit_fixture_read(self.client, "/fixture/probe.txt", submission))
         self.assertEqual([
             mock.call("POST", "/v1/requests", {"operation": "read-fixture", "path": "/fixture/probe.txt",
-                                               "submissionID": self.submission_id}, timeout=mock.ANY),
-            mock.call("GET", self.submission_lookup, timeout=2),
+                                               "submissionID": self.submission_id}, before_send=submission.begin,
+                      abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
         ], self.client.call.call_args_list)
+
+    def test_interrupt_while_fixture_read_is_prepared_does_not_dispatch(self):
+        release = threading.Event()
+        finished = threading.Event()
+        dispatched = threading.Event()
+        previous = signal.getsignal(signal.SIGINT)
+
+        def call(method, path, body=None, **options):
+            if path == "/v1/status":
+                return {}
+            self.assertEqual(("POST", "/v1/requests"), (method, path))
+            try:
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                self.assertTrue(release.wait(3))
+                options["before_send"]()
+                dispatched.set()
+                return {"id": "test-request"}
+            finally:
+                finished.set()
+
+        self.client.call.side_effect = call
+        try:
+            self.assertEqual(130, read_fixture(self.client, "/fixture/probe.txt"))
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(3))
+        self.assertFalse(dispatched.is_set())
+        self.assertEqual(previous, signal.getsignal(signal.SIGINT))
+        self.assertEqual(["/v1/status", "/v1/requests"], [entry.args[1] for entry in self.client.call.call_args_list])
+
+    def test_interrupted_fixture_read_against_a_legacy_helper_never_reposts(self):
+        def call(method, path, body=None, **options):
+            if path == "/v1/status":
+                return {}
+            if method == "POST":
+                options["before_send"]()
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            self.assertEqual(self.submission_lookup, path)
+            raise APIError("Unknown route or request", 409)
+
+        self.client.call.side_effect = call
+        with mock.patch("mpctl.uuid.uuid4", return_value=self.submission_id), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(Unavailable, "Could not confirm cancellation of read submission"):
+                read_fixture(self.client, "/fixture/probe.txt")
+        self.assertEqual(["/v1/status", "/v1/requests", self.submission_lookup],
+                         [entry.args[1] for entry in self.client.call.call_args_list])
 
     def test_submission_lookup_rejects_an_empty_request_id(self):
         self.client.call.return_value = {"id": "", "submissionID": self.submission_id}
@@ -237,7 +286,7 @@ class RunCLI(unittest.TestCase):
         self.assertEqual(previous, signal.getsignal(signal.SIGINT))
         self.client.submit.assert_called_once()
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
             mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
         ])
@@ -260,7 +309,7 @@ class RunCLI(unittest.TestCase):
                     dict(terminal, id="test-request"),
                 ]
                 calls = [
-                    mock.call("GET", self.submission_lookup, timeout=2),
+                    mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
                     mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
                     mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
                     mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
@@ -349,7 +398,7 @@ class RunCLI(unittest.TestCase):
             self.assertEqual(b"before cancellation\n", stdout.buffer.getvalue())
         self.client.submit.assert_called_once()
         self.assertEqual(self.client.call.call_args_list, [
-            mock.call("GET", self.submission_lookup, timeout=2),
+            mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
             mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
             mock.call("POST", self.route + "/cancel", {}, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.route, abort=mock.ANY, timeout=mock.ANY),
