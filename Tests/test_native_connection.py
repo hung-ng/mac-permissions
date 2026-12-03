@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -9,7 +10,9 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 import zipfile
 
@@ -97,7 +100,7 @@ class NativeConnection(unittest.TestCase):
     def check(self, profile=None):
         return subprocess.run([self.controller, "--check", "--profile", str(profile or self.profile)], capture_output=True, text=True, timeout=20)
 
-    def request(self, method, path, body=None, authorization=None, host=None, origin=None):
+    def request(self, method, path, body=None, authorization=None, host=None, origin=None, read_delay=0):
         data = b"" if body is None else json.dumps(body).encode()
         token = self.profile_value["ownerToken"] if authorization is None else authorization
         headers = [method + " " + path + " HTTP/1.1", "Host: " + (host or "127.0.0.1:" + str(self.bridge_port)),
@@ -107,12 +110,27 @@ class NativeConnection(unittest.TestCase):
         if origin:
             headers.append("Origin: " + origin)
         # Apple's bundled Python links an older TLS library. Use the system TLS 1.3 client.
-        result = subprocess.run(["/usr/bin/openssl","s_client","-connect","127.0.0.1:"+str(self.bridge_port),"-tls1_3", "-quiet",
-            "-CAfile",str(self.folder/"connection/server.pem"),"-verify_return_error"],
-            input="\r\n".join(headers).encode()+b"\r\n\r\n"+data,capture_output=True,timeout=8)
-        self.assertIn(b"HTTP/1.1",result.stdout,result.stderr.decode(errors="replace"))
-        head, payload = result.stdout.split(b"\r\n\r\n", 1)
-        return int(head.split(b" ")[1]), json.loads(payload)
+        command = ["/usr/bin/openssl", "s_client", "-connect", f"127.0.0.1:{self.bridge_port}", "-tls1_3", "-quiet",
+                   "-CAfile", str(self.folder / "connection/server.pem"), "-verify_return_error"]
+        wire_request = "\r\n".join(headers).encode() + b"\r\n\r\n" + data
+        with tempfile.TemporaryFile() as log, subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log) as client:
+            deadline = threading.Timer(8, client.kill)
+            deadline.start()
+            try:
+                client.stdin.write(wire_request)
+                client.stdin.close()
+                if read_delay:
+                    time.sleep(read_delay)
+                with http.client.HTTPResponse(types.SimpleNamespace(makefile=lambda mode: client.stdout)) as response:
+                    response.begin()
+                    self.assertIsNotNone(response.length)
+                    return response.status, json.loads(response.read())
+            except http.client.HTTPException as error:
+                log.seek(0)
+                self.fail(f"{error}\n{log.read().decode(errors='replace')}")
+            finally:
+                deadline.cancel()
+                self.stop_app(client)
 
     def test_01_native_pinned_tls_authenticates_helper(self):
         result = self.check()
@@ -297,3 +315,21 @@ class NativeConnection(unittest.TestCase):
         self.assertIn("IsADirectoryError", result.stderr)
         self.assertTrue(blocked_archive.is_dir())
         self.assertFalse(checksum.exists())
+
+    def test_18_large_owner_history_is_delivered_in_full(self):
+        expected = {}
+        for index in range(48):
+            value = str(index).ljust(65536, "x")
+            request = self.owner.submit("/usr/bin/true", [], self.temp.name, {"TEST_PAYLOAD": value})
+            expected[request["id"]] = value
+
+        status, response = self.request("GET", "/v1/requests", read_delay=.2)
+        self.assertEqual(200, status, response.get("error"))
+        history = {request["id"]: request["spec"]["env"]["TEST_PAYLOAD"] for request in response["requests"]
+                   if request["id"] in expected}
+        self.assertEqual(expected, history)
+
+    def test_19_completed_requests_release_bridge_connections(self):
+        for _ in range(65):
+            status, response = self.request("GET", "/v1/status")
+            self.assertEqual(200, status, response.get("error"))

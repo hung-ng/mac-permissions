@@ -17,7 +17,14 @@ final class IncomingConnection {
     }
     func answer(_ status: Int, _ data: Data) {
         let header = Data("HTTP/1.1 \(status) Response\r\nContent-Type: application/json\r\nContent-Length: \(data.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
-        connection.send(content: header + data, completion: .contentProcessed { [self] _ in connection.cancel() })
+        connection.send(content: header + data, contentContext: .finalMessage, isComplete: true,
+                        completion: .contentProcessed { [connection] error in
+            guard error == nil else { connection.cancel(); return }
+            // The send completion can arrive with bytes still queued. Wait for the peer or the connection deadline.
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in
+                connection.cancel()
+            }
+        })
     }
     func reject(_ status: Int, _ reason: String) { answer(status, (try? encodedJSON(["error": reason])) ?? Data()) }
     func readNext() {
