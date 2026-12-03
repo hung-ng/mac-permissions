@@ -107,6 +107,7 @@ final class Core {
         var result = request
         if result["state"] as? String == "pending", (result["expires"] as? Double ?? 0) <= clock() { result["state"] = "expired" }
         if let id = request["id"] as? String, let session = sessions[id] {
+            result["sequencedInput"] = true
             session.lock.lock()
             if let code = session.exitCode {
                 if result["state"] as? String == "running" { result["state"] = code == 0 ? "succeeded" : "failed" }
