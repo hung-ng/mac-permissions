@@ -32,18 +32,27 @@ let nextHistoryCursor = null;
 const $=s=>document.querySelector(s), el=(tag,text)=>{let node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node};
 async function api(path,body){if(window.nativeController){return await window.webkit.messageHandlers.nativeAPI.postMessage(body===undefined?{path}:{path,body})}let r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});let value=await r.json();if(!r.ok){let e=Error(value.error||r.statusText);e.status=r.status;throw e}return value}
 function detail(parent,label,value){let d=el('details'),s=el('summary',label),p=el('pre',typeof value==='string'?value:JSON.stringify(value,null,2));d.append(s,p);parent.append(d)}
-async function performAction(button, path, body, previousAttemptTime) {
+async function performAction(button, path, body) {
     const actionKey = button.dataset.actionKey;
     if (!connected || pendingActions.has(actionKey)) return;
     pendingActions.add(actionKey);
     updateActionControls();
     try {
         actionFailures.delete(actionKey);
+        let request, previousAttemptTime;
         try {
+            if (body.action === 'retry') {
+                const previous = await api('requests/' + encodeURIComponent(body.id));
+                if (previous.id !== body.id || previous.fingerprint !== body.fingerprint || previous.state !== 'blocked') {
+                    throw Error('This request changed. Review its current state before retrying.');
+                }
+                previousAttemptTime = previous.result?.time;
+            }
+            if (path === 'action') request = body;
             await api(path, body);
             if (path === 'probe') historyCursor = null;
         } catch (error) {
-            actionFailures.set(actionKey, {request: path === 'action' ? body : undefined, previousAttemptTime, message: error.message});
+            actionFailures.set(actionKey, {request, previousAttemptTime, message: error.message});
         }
         await refresh(false, actionKey);
     } finally {
@@ -51,7 +60,7 @@ async function performAction(button, path, body, previousAttemptTime) {
         updateActionControls();
     }
 }
-function action(parent,label,type,r){let b=el('button',label);b.dataset.actionKey=r.id;if(type==='approve')b.className='primary';b.onclick=()=>performAction(b,'action',{id:r.id,fingerprint:r.fingerprint,action:type},r.result?.time);parent.append(b)}
+function action(parent,label,type,r){let b=el('button',label);b.dataset.actionKey=r.id;if(type==='approve')b.className='primary';b.onclick=()=>performAction(b,'action',{id:r.id,fingerprint:r.fingerprint,action:type});parent.append(b)}
 function renderLaunch(a, s) {
     const argv = [s.argv0 ?? s.tool.path, ...s.args];
     const terminal = s.tty ? 'PTY, stdout and stderr merged' : 'pipes, separate stdout and stderr';
@@ -108,10 +117,16 @@ async function lookUpAction(id, failure) {
     pendingActionLookups.add(failure);
     try {
         const item = await api('requests/' + encodeURIComponent(id));
-        if (item.id === id && actionFailures.get(id) === failure && isActionRecorded(item)) {
-            actionFailures.delete(id);
-            if (connected) updateActionWarning();
+        if (item.id !== id || actionFailures.get(id) !== failure || !isActionRecorded(item)) return;
+        if (connected) {
+            const row = $('#requests').querySelector(`article[data-request-id="${CSS.escape(id)}"]`);
+            if (row) {
+                row.replaceWith(renderRequest(item, row));
+                updateActionControls();
+            }
         }
+        actionFailures.delete(id);
+        if (connected) updateActionWarning();
     } catch {
         // A later refresh can check the outcome again.
     } finally {
