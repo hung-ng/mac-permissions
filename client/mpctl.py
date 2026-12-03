@@ -362,6 +362,9 @@ def acknowledge_output(client, route, cursor):
         except APIError as error:
             if reply_unavailable(error):
                 continue
+        except Exception:
+            # The command result survives errors reading this optional reply.
+            return
         return
 
 

@@ -128,9 +128,10 @@ class RunCLI(unittest.TestCase):
 
     def test_drains_output_when_launch_has_already_stopped(self):
         cases = [("succeeded", 0, False, {}), ("failed", 9, False, APIError("Connection closed")),
+                 ("failed", 9, False, RuntimeError("Could not decode the final acknowledgement")),
                  ("cancelled", 143, True, {})]
         for state, code, tty, acknowledgement in cases:
-            with self.subTest(state=state):
+            with self.subTest(state=state, acknowledgement=type(acknowledgement).__name__):
                 self.options.tty = tty
                 self.options.no_tty = not tty
                 chunks = [("stdout", b"finished\xff")]
@@ -142,6 +143,7 @@ class RunCLI(unittest.TestCase):
                     {"state": state, "pid": 1234},
                     {"events": events, "next": len(events), "complete": True, "exitCode": code},
                     acknowledgement,
+                    {"ok": True},
                 ]
                 stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
                 stderr = io.TextIOWrapper(io.BytesIO(), write_through=True)
