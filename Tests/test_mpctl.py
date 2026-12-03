@@ -15,7 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "client"))
 from api import Client, InvalidResponse
 from mpctl import (APIError, PathRequest, Unavailable, acknowledge_output, bounded_request, perform_request_action,
-                   probe, read_existing_request, read_fixture, recover_submission, run, send_input)
+                   probe, read_existing_request, read_fixture, recover_submission, run, send_input, submit_with_receipt)
 
 
 class RequestActions(unittest.TestCase):
@@ -211,6 +211,18 @@ class RunCLI(unittest.TestCase):
             mock.call("POST", "/v1/requests", {"operation": "read-fixture", "path": "/fixture/probe.txt",
                                                "submissionID": self.submission_id}, before_transmit=mock.ANY,
                       abort=mock.ANY, timeout=mock.ANY),
+            mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
+        ], self.client.call.call_args_list)
+
+    def test_report_recovers_after_a_receipt_with_the_wrong_state(self):
+        body = dict(pid=1234, path="/fixture", errno=1, submissionID=self.submission_id)
+        accepted = {"id": "test-request", "submissionID": self.submission_id, "state": "reported"}
+        self.client.call.side_effect = [dict(accepted, state="pending"), accepted]
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(accepted, submit_with_receipt(self.client, "/v1/reports", body,
+                                                           kind="report", expected_state="reported"))
+        self.assertEqual([
+            mock.call("POST", "/v1/reports", body, before_transmit=None, abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
         ], self.client.call.call_args_list)
 

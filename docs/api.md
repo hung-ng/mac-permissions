@@ -56,7 +56,7 @@ The output buffer holds at most 16 MiB of unacknowledged output. Overflow cancel
 
 ## Report a real permission block
 
-`POST /v1/reports` accepts a positive `pid`, absolute `path`, failing `errno`, and an operation description. The helper records currently observable process ancestry. The controller labels the error as reported and the cause as uncertain. It does not mistake supplied evidence for an independently reproduced TCC failure.
+`POST /v1/reports` accepts a positive `pid`, absolute `path`, failing `errno`, and an operation description. The helper records currently observable process ancestry. The controller labels the error as reported and the cause as uncertain. An optional `submissionID` lets callers recover the record through `GET /v1/requests?submissionID=<uuid>` while it is retained. `mpctl report` waits up to ten seconds for the reply, then looks up the same ID for up to ten more seconds if the reply is lost or stalls.
 
 `GET /v1/status` returns helper signing identity, ancestry, app location, and the most recent live permission-operation evidence. There is no boolean that claims universal FDA or App Management access.
 

@@ -196,6 +196,31 @@ def recover_submission(client, submission_id):
         abort.abort()
 
 
+def submit_with_receipt(client, path, body, *, kind, before_transmit=None, expected_state=None):
+    submission_id = body["submissionID"]
+    post = partial(client.call, "POST", path, body, before_transmit=before_transmit)
+
+    def validate(request):
+        if not has_request_id(request):
+            raise InvalidResponse("The helper did not return a request ID.")
+        if request.get("submissionID", submission_id) != submission_id:
+            raise InvalidResponse("The helper did not return the matching submission.")
+        if expected_state is not None and request.get("state") != expected_state:
+            raise InvalidResponse(f"The helper did not return a request in the {expected_state} state.")
+        return request
+
+    try:
+        return validate(bounded_http_request(post))
+    except APIError as error:
+        if not reply_unavailable(error):
+            raise
+    print(f"{kind.capitalize()} request reply unavailable. Looking up submission {submission_id}", file=sys.stderr)
+    try:
+        return validate(recover_submission(client, submission_id))
+    except APIError as error:
+        raise Unavailable(f"Could not confirm {kind} submission {submission_id}. {error}") from error
+
+
 def has_new_attempt(before, current):
     before_result, current_result = before.get("result"), current.get("result")
     if not isinstance(before_result, dict) or not isinstance(current_result, dict):
@@ -311,19 +336,7 @@ class PathRequest:
         submission = RequestSubmission(self._interrupted)
         self._submission = submission
         body = dict(operation=self.operation, path=self.path, submissionID=submission.id)
-        post = partial(self.client.call, "POST", "/v1/requests", body, before_transmit=submission.begin)
-        try:
-            request = bounded_http_request(post)
-            if not has_request_id(request):
-                raise InvalidResponse("The helper did not return a request ID.")
-        except APIError as error:
-            if not reply_unavailable(error):
-                raise
-            print(f"{self.kind.capitalize()} request reply unavailable. Looking up submission {submission.id}", file=sys.stderr)
-            try:
-                request = recover_submission(self.client, submission.id)
-            except APIError as lookup_error:
-                raise Unavailable(f"Could not confirm {self.kind} submission {submission.id}. {lookup_error}") from lookup_error
+        request = submit_with_receipt(self.client, "/v1/requests", body, kind=self.kind, before_transmit=submission.begin)
         self.request = request
         self._submission = None
         return request
@@ -804,7 +817,9 @@ def main():
     if options.action == "run":
         return run(client, options)
     if options.action == "report":
-        dump(client.call("POST", "/v1/reports", dict(pid=options.pid,path=os.path.abspath(options.path),errno=options.errno,operation=options.operation)))
+        body = dict(pid=options.pid, path=os.path.abspath(options.path), errno=options.errno,
+                    operation=options.operation, submissionID=str(uuid.uuid4()))
+        dump(submit_with_receipt(client, "/v1/reports", body, kind="report", expected_state="reported"))
         return 0
     if options.action == "app-fixture-update":
         return report_path_request(client, "app-management-fixture", os.path.abspath(options.path))
