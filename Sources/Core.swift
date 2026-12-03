@@ -218,17 +218,7 @@ final class Core {
                 permissionEvidence["appManagement"] = ["status": "grant-unverified", "lastOperation": result]
                 audit(action, id: id, fingerprint: stored["fingerprint"] as! String); return view(requests[id]!, owner: owner)
             }
-            var result = probe(path)
-            if operation == "read-fixture", result["errno"] as? Int32 == 0 {
-                let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                if fd >= 0 {
-                    var st = stat(), buffer = [UInt8](repeating: 0, count: 256)
-                    let valid = fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_uid == getuid() && st.st_size <= 256
-                    let count = valid ? read(fd, &buffer, buffer.count) : -1; close(fd)
-                    if count >= 0 { result["data"] = Data(buffer.prefix(count)).base64EncodedString(); result["operation"] = "read-owner-fixture" }
-                    else { result["classification"] = "unverified"; result["explanation"] = "Fixture must be a regular file owned by this user, at most 256 bytes."; result["errno"] = EINVAL }
-                } else { result = probe(path) }
-            }
+            let result = operation == "read-fixture" ? readFixture(path) : probe(path)
             let success = result["errno"] as? Int32 == 0
             requests[id]?["state"] = success ? "succeeded" : "blocked"; requests[id]?["result"] = result
             permissionEvidence["fullDiskAccess"] = ["status": "unverified-global", "lastOperation": result]
