@@ -341,11 +341,10 @@ class Integration(unittest.TestCase):
             "    sys.exit(69)\n"
         )
         tool = (
-            "import pathlib, sys, time\n"
+            "import pathlib, signal, sys, time\n"
+            "signal.alarm(10)\n"
             "release = pathlib.Path(sys.argv[1])\n"
-            "deadline = time.monotonic() + 10\n"
             "while not release.exists():\n"
-            "    if time.monotonic() > deadline: sys.exit(10)\n"
             "    time.sleep(.01)\n"
             "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
             "sys.exit(7)\n"
@@ -376,14 +375,14 @@ class Integration(unittest.TestCase):
                         if legacy and self.path == route + "/cancel":
                             connections_closed[None].wait(3)
                         slow = False
-                        if self.command == "POST" and self.path == route + "/input" and status == 200:
+                        if self.command == "POST" and self.path == route + "/input":
                             frame = json.loads(body)
                             sequence = frame.get("sequence")
-                            slow = frame not in frames
+                            slow = status == 200 and frame not in frames
                             frames.append(frame)
                             if slow:
                                 payload = b" " * 256 + payload
-                            elif frame["eof"]:
+                            elif status == 200 and frame["eof"]:
                                 eof_acknowledged.set()
                         self.send_response(status)
                         self.send_header("Content-Length", str(len(payload)))
@@ -432,6 +431,8 @@ class Integration(unittest.TestCase):
                                 if process.poll() is None:
                                     process.kill()
                                     process.wait(5)
+                                    if request:
+                                        self.launcher.call("POST", "/v1/requests/" + request["id"] + "/cancel", {}, timeout=2)
                     finally:
                         relay.shutdown()
                         thread.join(timeout=3)
