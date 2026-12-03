@@ -2,6 +2,7 @@ import base64
 import io
 import pathlib
 import signal
+import socket
 import sys
 import threading
 import time
@@ -209,7 +210,7 @@ class RunCLI(unittest.TestCase):
             self.assertEqual(accepted, submit_fixture_read(self.client, "/fixture/probe.txt", submission))
         self.assertEqual([
             mock.call("POST", "/v1/requests", {"operation": "read-fixture", "path": "/fixture/probe.txt",
-                                               "submissionID": self.submission_id}, before_send=submission.begin,
+                                               "submissionID": self.submission_id}, before_transmit=submission.begin,
                       abort=mock.ANY, timeout=mock.ANY),
             mock.call("GET", self.submission_lookup, abort=mock.ANY, timeout=2),
         ], self.client.call.call_args_list)
@@ -227,7 +228,7 @@ class RunCLI(unittest.TestCase):
             try:
                 signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
                 self.assertTrue(release.wait(3))
-                options["before_send"]()
+                options["before_transmit"]()
                 dispatched.set()
                 return {"id": "test-request"}
             finally:
@@ -248,7 +249,7 @@ class RunCLI(unittest.TestCase):
             if path == "/v1/status":
                 return {}
             if method == "POST":
-                options["before_send"]()
+                options["before_transmit"]()
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
             self.assertEqual(self.submission_lookup, path)
             raise APIError("Unknown route or request", 409)
@@ -261,6 +262,67 @@ class RunCLI(unittest.TestCase):
         self.assertEqual(["/v1/status", "/v1/requests", self.submission_lookup],
                          [entry.args[1] for entry in self.client.call.call_args_list])
 
+    def test_interrupt_during_fixture_read_connect_does_not_lookup_unsent_request(self):
+        with mock.patch("api.credential", return_value="a" * 64):
+            client = Client("http://127.0.0.1:43187", "unused")
+        open_http = client.opener.open
+        release = threading.Event()
+        lookups = []
+
+        def open_request(request, **options):
+            if request.selector == "/v1/status":
+                return io.BytesIO(b"{}")
+            if request.get_method() == "GET":
+                lookups.append(request.selector)
+                raise APIError("Unknown route or request", 409)
+            return open_http(request, **options)
+
+        connection, peer = socket.socketpair()
+        with connection, peer:
+            def connect(*args, **options):
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                self.assertTrue(release.wait(3))
+                return connection
+
+            try:
+                with mock.patch.object(client.opener, "open", side_effect=open_request), \
+                        mock.patch("api.socket.create_connection", side_effect=connect), \
+                        mock.patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(130, read_fixture(client, "/fixture/probe.txt"))
+            finally:
+                release.set()
+            peer.settimeout(2)
+            self.assertEqual(b"", peer.recv(1))
+        self.assertEqual([], lookups)
+
+    def test_completed_fixture_read_ignores_signal_during_handler_restoration(self):
+        numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        original_handlers = {number: signal.getsignal(number) for number in numbers}
+        install = signal.signal
+        delivered = False
+
+        def install_handler(number, handler):
+            nonlocal delivered
+            old = install(number, handler)
+            if number == signal.SIGINT and handler == original_handlers[number]:
+                delivered = True
+                signal.raise_signal(signal.SIGTERM)
+            return old
+
+        self.client.call.side_effect = [{}, {"id": "test-request"},
+                                       {"state": "succeeded", "result": {"data": "b2s="}}]
+        stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+        try:
+            with stdout, mock.patch("mpctl.signal.signal", side_effect=install_handler), \
+                    mock.patch.multiple(sys, stdout=stdout, stderr=io.StringIO()):
+                self.assertEqual(0, read_fixture(self.client, "/fixture/probe.txt"))
+                self.assertEqual(b"ok", stdout.buffer.getvalue())
+            self.assertTrue(delivered)
+            self.assertEqual(original_handlers, {number: signal.getsignal(number) for number in numbers})
+        finally:
+            for number, handler in original_handlers.items():
+                install(number, handler)
+
     def test_submission_lookup_rejects_an_empty_request_id(self):
         self.client.call.return_value = {"id": "", "submissionID": self.submission_id}
         with self.assertRaisesRegex(APIError, "did not return the matching submission"):
@@ -270,7 +332,7 @@ class RunCLI(unittest.TestCase):
         previous = signal.getsignal(signal.SIGINT)
 
         def interrupt_submit(*args, **options):
-            options["before_send"]()
+            options["before_transmit"]()
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
             self.fail("The interrupt did not stop waiting for the launch reply")
 
@@ -293,7 +355,7 @@ class RunCLI(unittest.TestCase):
 
     def test_uses_terminal_readback_after_both_cancellation_replies_are_lost(self):
         def interrupt_submit(*args, **options):
-            options["before_send"]()
+            options["before_transmit"]()
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
 
         cases = (({"state": "cancelled"}, 130), ({"state": "succeeded", "pid": 1234}, 0),
@@ -348,9 +410,9 @@ class RunCLI(unittest.TestCase):
             try:
                 preparing.set()
                 self.assertTrue(proceed.wait(3))
-                before_send = options.get("before_send")
-                if before_send is not None:
-                    before_send()
+                before_transmit = options.get("before_transmit")
+                if before_transmit is not None:
+                    before_transmit()
                 sent.set()
                 return {"id": "test-request"}
             finally:
@@ -378,7 +440,7 @@ class RunCLI(unittest.TestCase):
 
     def test_lost_early_cancellation_reply_recovers_and_drains_running_tool(self):
         def interrupt_submit(*args, **options):
-            options["before_send"]()
+            options["before_transmit"]()
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
         self.client.submit.side_effect = interrupt_submit
