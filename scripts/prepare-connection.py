@@ -11,6 +11,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "client"))
 from api import Client
 
 RENAME_EXCL = 0x00000004
+PROFILE_FILENAME = "Mini Connection.macpermissions"
 
 
 def private_write(path, data):
@@ -28,6 +30,29 @@ def private_write(path, data):
     with os.fdopen(fd, "wb") as file:
         os.fchmod(file.fileno(), 0o600)
         file.write(data)
+
+
+def read_private_export_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError(f"{path.name} must be a private regular file owned by you")
+        data = file.read(65537)
+    if not data or len(data) > 65536:
+        raise ValueError(f"{path.name} must be between 1 and 65536 bytes")
+    return data
+
+
+def authenticated_helper(state, helper_port):
+    client = Client(f"http://127.0.0.1:{helper_port}", str(pathlib.Path(state) / "owner.token"))
+    status = client.call("GET", "/v1/status")
+    client.call("GET", "/v1/requests")
+    helper = status.get("helper")
+    fingerprint = helper.get("sha256") if isinstance(helper, dict) else None
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValueError("The helper did not report a valid SHA-256 identity")
+    return fingerprint, client.token
 
 
 def publish_export(staging, output):
@@ -73,13 +98,9 @@ def prepare(output, state, bind, hosts, name, port, helper_port, helper_sha=None
     if os.path.lexists(output):
         raise ValueError("A connection already exists here. Reuse it, or choose a new private output directory to rotate identity.")
     if helper_sha is None:
-        client = Client("http://127.0.0.1:" + str(helper_port), str(pathlib.Path(state) / "owner.token"))
-        status = client.call("GET", "/v1/status")
-        client.call("GET", "/v1/requests")
-        helper_sha = status["helper"]["sha256"]
-        owner_token = client.token
+        helper_sha, owner_token = authenticated_helper(state, helper_port)
     config_path = output / "bridge.json"
-    profile_path = output / "Mini Connection.macpermissions"
+    profile_path = output / PROFILE_FILENAME
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".mac-permissions-export-", dir=output.parent) as temporary:
         work = pathlib.Path(temporary)
@@ -133,9 +154,54 @@ def prepare(output, state, bind, hosts, name, port, helper_port, helper_sha=None
     return config_path, profile_path, fingerprint
 
 
+def refresh_profile(output, state):
+    output = pathlib.Path(output).absolute()
+    info = output.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("The export directory must be private and owned by you")
+
+    config_path = output / "bridge.json"
+    profile_path = output / PROFILE_FILENAME
+    bridge = json.loads(read_private_export_file(config_path))
+    profile = json.loads(read_private_export_file(profile_path))
+    mismatch = "The existing bridge and profile disagree. Export a new connection."
+    if not isinstance(bridge, dict) or not isinstance(profile, dict):
+        raise ValueError(mismatch)
+    bind, port, helper_port = (bridge.get(field) for field in ("bind", "port", "helperPort"))
+    if not isinstance(bind, str) or any(type(value) is not int or not 1024 < value <= 65535 for value in (port, helper_port)):
+        raise ValueError(mismatch)
+    if bridge.get("version") != 1 or profile.get("version") != 1 or profile.get("profileID") != bridge.get("profileID"):
+        raise ValueError(mismatch)
+    try:
+        uuid.UUID(profile["profileID"])
+        endpoint = f"https://{ipaddress.IPv4Address(bind)}:{port}"
+        der = base64.b64decode(profile["certificateDER"], validate=True)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(mismatch) from error
+    certificate_sha = hashlib.sha256(der).hexdigest()
+    if (profile.get("endpoint") != endpoint or profile.get("certificateSHA256") != certificate_sha
+            or read_private_export_file(output / "server.der") != der):
+        raise ValueError(mismatch)
+    expiry = subprocess.run(["/usr/bin/openssl", "x509", "-inform", "DER", "-checkend", "0", "-noout"],
+                            input=der, capture_output=True, timeout=15)
+    if expiry.returncode:
+        raise ValueError("The existing bridge certificate is invalid or expired. Export a new connection.")
+
+    helper_sha, token = authenticated_helper(state, helper_port)
+    profile.update(helperSHA256=helper_sha, ownerToken=token)
+    with tempfile.TemporaryDirectory(prefix=".mac-permissions-refresh-", dir=output) as temporary:
+        staging = pathlib.Path(temporary) / PROFILE_FILENAME
+        private_write(staging, json.dumps(profile, indent=2).encode())
+        staging.replace(profile_path)
+    return config_path, profile_path, certificate_sha
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tailscale", action="store_true")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--tailscale", action="store_true")
+    operation.add_argument("--refresh-profile", action="store_true",
+                           help="Refresh the owner profile in --output from the helper in --state-dir using existing bridge settings")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--host", action="append", default=[])
     parser.add_argument("--name", default="Mac mini")
@@ -148,7 +214,10 @@ def main():
         args.bind, dns, args.name = tailscale_self()
         if dns:
             args.host.append(dns)
-    config, profile, fingerprint = prepare(args.output, args.state_dir, args.bind, args.host, args.name, args.port, args.helper_port)
+    if args.refresh_profile:
+        config, profile, fingerprint = refresh_profile(args.output, args.state_dir)
+    else:
+        config, profile, fingerprint = prepare(args.output, args.state_dir, args.bind, args.host, args.name, args.port, args.helper_port)
     print("Bridge configuration: " + str(config))
     print("Private MacBook connection file: " + str(profile))
     print("Certificate SHA-256: " + fingerprint)

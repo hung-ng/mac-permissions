@@ -354,3 +354,26 @@ class NativeConnection(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
         self.assertEqual(hashlib.sha256(valid.read_bytes()).hexdigest(), hashlib.sha256(saved.read_bytes()).hexdigest())
         self.assertEqual(0o600, saved.stat().st_mode & 0o777)
+
+    def test_21_refreshed_profile_connects_without_restarting_the_bridge(self):
+        output = self.folder / "profile refresh"
+        output.mkdir(mode=0o700)
+        for path in (self.config, self.profile.parent / "server.der"):
+            copy = output / path.name
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+        profile = output / self.profile.name
+        profile.write_text(json.dumps(dict(self.profile_value, helperSHA256="0" * 64)))
+        profile.chmod(0o600)
+        self.assertIn("helper binary changed", self.check(profile).stderr)
+
+        bridge_pid = self.bridge.pid
+        result = subprocess.run([sys.executable, ROOT / "scripts/prepare-connection.py", "--refresh-profile",
+                                 "--state-dir", self.state, "--output", output],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(0, result.returncode, result.stderr)
+        refreshed = self.check(profile)
+        self.assertEqual(0, refreshed.returncode, refreshed.stderr)
+        self.assertTrue(json.loads(refreshed.stdout)["connected"])
+        self.assertEqual(bridge_pid, self.bridge.pid)
+        self.assertIsNone(self.bridge.poll())
