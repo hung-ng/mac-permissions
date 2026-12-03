@@ -82,4 +82,6 @@ If an input reply stalls or the connection drops, `mpctl run` gives recovery up 
 
 `mpctl probe` and `mpctl probe --fixture-read` use the same submission deadline, lookup, and interruption handling. With `--wait`, the CLI prints the completed approval result as JSON and cancels the original request if interrupted while waiting.
 
+`mpctl app-fixture-update` uses the same submission deadline, lookup, and interruption handling. It prints the request as JSON. The marker changes only after the owner approves that request.
+
 The audit file records request IDs, fingerprints, timestamps, and decisions. It excludes arguments, environment values, input, output, and credentials. The local browser uses a separate session key, same-origin checks, a loopback Host check, and no CORS access. Request text renders with `textContent`.

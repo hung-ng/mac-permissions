@@ -300,7 +300,7 @@ class PathRequest:
         self.client = client
         self.operation = operation
         self.path = path
-        self.kind = "read" if operation == "read-fixture" else operation
+        self.kind = {"read-fixture": "read", "app-management-fixture": "app fixture update"}.get(operation, operation)
         self.request = None
         self._submission = None
         self._interrupted = threading.Event()
@@ -413,9 +413,7 @@ def read_fixture(client, path):
     return PathRequest(client, "read-fixture", path).run(read)
 
 
-def probe(client, path, *, fixture_read, wait):
-    operation = "read-fixture" if fixture_read else "probe"
-
+def report_path_request(client, operation, path, *, wait=False):
     def report(pending):
         request = pending.submit()
         dump(wait_request(client, request) if wait else request)
@@ -423,6 +421,11 @@ def probe(client, path, *, fixture_read, wait):
         return pending.finish()
 
     return PathRequest(client, operation, path).run(report)
+
+
+def probe(client, path, *, fixture_read, wait):
+    operation = "read-fixture" if fixture_read else "probe"
+    return report_path_request(client, operation, path, wait=wait)
 
 
 def dump(value):
@@ -804,8 +807,7 @@ def main():
         dump(client.call("POST", "/v1/reports", dict(pid=options.pid,path=os.path.abspath(options.path),errno=options.errno,operation=options.operation)))
         return 0
     if options.action == "app-fixture-update":
-        dump(client.call("POST", "/v1/requests", dict(operation="app-management-fixture",path=os.path.abspath(options.path))))
-        return 0
+        return report_path_request(client, "app-management-fixture", os.path.abspath(options.path))
     if options.action == "read-fixture":
         return read_fixture(client, os.path.abspath(options.path))
     if options.action == "requests":

@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import pathlib
+import plistlib
 import select
 import shutil
 import signal
@@ -101,6 +102,16 @@ class Integration(unittest.TestCase):
 
     def approve(self, request):
         return self.owner.call("POST", "/v1/requests/" + request["id"] + "/approve", dict(fingerprint=request["fingerprint"]))
+
+    def app_fixture(self, name):
+        app = pathlib.Path(self.temp.name) / f"MacPermissionsFixture-{name}.app"
+        resources = app / "Contents/Resources"
+        resources.mkdir(parents=True)
+        with (app / "Contents/Info.plist").open("wb") as file:
+            plistlib.dump(dict(CFBundleIdentifier="dev.macpermissions.fixture." + name), file)
+        marker = resources / "mac-permissions-marker"
+        marker.write_text("mac-permissions app fixture v1\n")
+        return app, marker
 
     def output(self, request, timeout=10):
         route = "/v1/requests/" + request["id"]
@@ -777,11 +788,14 @@ class Integration(unittest.TestCase):
         launch = ("run", "--no-tty", "--", "/usr/bin/true")
         read = ("read-fixture", marker)
         probe = ("probe", folder, "--wait")
+        app, app_marker = self.app_fixture("interrupted-update")
+        update = ("app-fixture-update", app)
         phases = [(read, "approval", signal.SIGHUP), (probe, "approval", signal.SIGHUP)]
         if self.expect_submission_lookup:
             phases.extend([(launch, "submission", signal.SIGINT), (launch, "lookup", signal.SIGTERM),
                            (read, "submission", signal.SIGINT), (read, "lookup", signal.SIGTERM),
-                           (probe, "submission", signal.SIGINT), (probe, "lookup", signal.SIGTERM)])
+                           (probe, "submission", signal.SIGINT), (probe, "lookup", signal.SIGTERM),
+                           (update, "submission", signal.SIGINT), (update, "lookup", signal.SIGTERM)])
         for arguments, phase, number in phases:
             with self.subTest(action=arguments[0], phase=phase):
                 traffic = []
@@ -858,6 +872,8 @@ class Integration(unittest.TestCase):
                 if phase != "approval":
                     lookups = traffic.count(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]))
                     self.assertEqual(2 if phase == "lookup" and arguments[0] != "run" else 1, lookups)
+                if arguments[0] == "app-fixture-update":
+                    self.assertEqual("mac-permissions app fixture v1\n", app_marker.read_text())
 
     def test_cli_probe_wait_returns_the_approved_request(self):
         folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-waiting-probe"
@@ -1184,6 +1200,7 @@ class Integration(unittest.TestCase):
         folder.mkdir()
         marker = folder / "probe.txt"
         marker.write_bytes(b"fixture result\n")
+        app, app_marker = self.app_fixture("stalled-update")
         script = """
 import mpctl
 import sys
@@ -1196,11 +1213,13 @@ except (mpctl.APIError, OSError, ValueError) as error:
 """
         cases = [("launch", ["run", "--no-tty", "--", "/usr/bin/printf", "launch result"], b"launch result"),
                  ("read", ["read-fixture", marker], marker.read_bytes()),
-                 ("probe", ["probe", folder], None)]
+                 ("probe", ["probe", folder], None),
+                 ("app-update", ["app-fixture-update", app], None)]
         for name, arguments, expected in cases:
             with self.subTest(operation=name):
                 traffic = []
                 submitted = []
+                submission_received = threading.Event()
                 lookup_started = threading.Event()
                 stop_reply = threading.Event()
 
@@ -1213,7 +1232,8 @@ except (mpctl.APIError, OSError, ValueError) as error:
                         traffic.append((self.command, self.path))
                         submission = self.command == "POST" and self.path == "/v1/requests" and status == 200
                         if submission:
-                            submitted.append((json.loads(payload), json.loads(body)["submissionID"]))
+                            submitted.append((json.loads(payload), json.loads(body).get("submissionID")))
+                            submission_received.set()
                         if self.command == "GET" and self.path.startswith("/v1/requests?submissionID="):
                             lookup_started.set()
                         self.send_response(status)
@@ -1242,9 +1262,11 @@ except (mpctl.APIError, OSError, ValueError) as error:
                         with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                               stderr=subprocess.PIPE) as process:
                             try:
-                                self.assertTrue(lookup_started.wait(4), "CLI stayed blocked on the submission reply")
+                                self.assertTrue(submission_received.wait(4), "The helper did not receive the request")
                                 self.assertEqual(1, len(submitted))
                                 request, submission_id = submitted[0]
+                                self.assertIsNotNone(submission_id, "The CLI omitted the submission ID")
+                                self.assertTrue(lookup_started.wait(4), "CLI stayed blocked on the submission reply")
                                 self.assertIn(("GET", "/v1/requests?submissionID=" + submission_id), traffic)
                                 route = "/v1/requests/" + request["id"]
                                 self.assertEqual("pending", self.owner.call("GET", route)["state"])
@@ -1264,6 +1286,12 @@ except (mpctl.APIError, OSError, ValueError) as error:
                                     self.assertEqual(b"", out)
                                     self.assertEqual("pending", self.owner.call("GET", route)["state"])
                                 self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                                if name == "app-update":
+                                    self.assertEqual("mac-permissions app fixture v1\n", app_marker.read_text())
+                                    if self.expect_submission_lookup:
+                                        approved = self.approve(json.loads(out))
+                                        self.assertEqual("succeeded", approved["state"])
+                                        self.assertEqual("mac-permissions app fixture v2\n", app_marker.read_text())
                             finally:
                                 stop_reply.set()
                                 if process.poll() is None:
@@ -1311,14 +1339,14 @@ except (mpctl.APIError, OSError, ValueError) as error:
         self.assertEqual(b'custom argv zero\n',self.output(request)[0])
 
     def test_13_disposable_app_update_is_an_actual_write(self):
-        app = pathlib.Path(self.temp.name) / 'MacPermissionsFixture-test.app'
-        (app/'Contents/Resources').mkdir(parents=True)
-        import plistlib
-        with (app/'Contents/Info.plist').open('wb') as file:
-            plistlib.dump(dict(CFBundleIdentifier='dev.macpermissions.fixture.test'),file)
-        marker=app/'Contents/Resources/mac-permissions-marker'
-        marker.write_text('mac-permissions app fixture v1\n')
-        request=self.launcher.call('POST','/v1/requests',dict(operation='app-management-fixture',path=str(app)))
+        app, marker = self.app_fixture("test")
+        command = [sys.executable, ROOT / "client/mpctl.py", "--endpoint", self.endpoint,
+                   "--token-file", self.state / "launcher.token", "app-fixture-update", app]
+        cli = subprocess.run(command, capture_output=True, text=True, timeout=4)
+        self.assertEqual(0, cli.returncode, cli.stderr)
+        request = json.loads(cli.stdout)
+        self.assertEqual("pending", request["state"])
+        self.assertEqual("mac-permissions app fixture v1\n", marker.read_text())
         result=self.approve(request)
         self.assertEqual('succeeded',result['state'])
         self.assertEqual('mac-permissions app fixture v2\n',marker.read_text())
