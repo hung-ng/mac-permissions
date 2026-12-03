@@ -448,6 +448,82 @@ class Integration(unittest.TestCase):
             for frames in input_frames.values():
                 self.assertEqual([frames[0], frames[0]], frames)
 
+    def test_cli_recovers_slow_approval_and_output_polls(self):
+        upstream_port = self.port
+        cli = "import mpctl\nimport sys\nmpctl.RECONNECT_WINDOW = .7\nsys.exit(mpctl.main())"
+        tool = "import sys\nprint('same output', flush=True)\nsys.exit(7)"
+        for phase, suffix in (("approval", ""), ("output", "/events?after=0")):
+            with self.subTest(phase=phase):
+                traffic = []
+                request = {}
+                accepted = threading.Event()
+                stalled = threading.Event()
+                stop_reply = threading.Event()
+
+                class SlowPoll(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def relay(self):
+                        _, status, payload = forward_to_helper(self, upstream_port)
+                        traffic.append((self.command, self.path))
+                        if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                            request.update(json.loads(payload))
+                            accepted.set()
+                        poll_path = "/v1/requests/" + request.get("id", "") + suffix
+                        slow = self.command == "GET" and self.path == poll_path and status == 200 and not stalled.is_set()
+                        if slow:
+                            payload = b" " * 256 + payload
+                            stalled.set()
+                        self.send_response(status)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        if slow:
+                            try:
+                                for byte in payload:
+                                    self.wfile.write(bytes([byte]))
+                                    if stop_reply.wait(.03):
+                                        return
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
+                        else:
+                            self.wfile.write(payload)
+
+                    do_GET = do_POST = relay
+
+                with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowPoll) as relay:
+                    thread = threading.Thread(target=relay.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        command = [sys.executable, "-c", cli, "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                                   "--token-file", self.state / "launcher.token", "run", "--no-tty", "--",
+                                   "/usr/bin/python3", "-c", tool]
+                        env = dict(os.environ, PYTHONPATH=str(ROOT / "client"))
+                        with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE) as process:
+                            try:
+                                self.assertTrue(accepted.wait(4), "The helper did not receive the launch")
+                                if phase == "approval":
+                                    self.assertTrue(stalled.wait(4), "The fixture did not hold the pending approval reply")
+                                self.approve(request)
+                                out, err = process.communicate(timeout=4)
+                                self.assertTrue(stalled.is_set())
+                                self.assertEqual(7, process.returncode, err)
+                                self.assertEqual(b"same output\n", out)
+                                self.assertIn(b"Reconnected to the same request.", err)
+                                poll_path = "/v1/requests/" + request["id"] + suffix
+                                self.assertGreaterEqual(traffic.count(("GET", poll_path)), 2)
+                                self.assertEqual(1, traffic.count(("POST", "/v1/requests")))
+                                self.assertFalse(any(method == "POST" and path.endswith("/cancel") for method, path in traffic))
+                            finally:
+                                stop_reply.set()
+                                if process.poll() is None:
+                                    process.kill()
+                                    process.wait(5)
+                    finally:
+                        relay.shutdown()
+                        thread.join(timeout=3)
+
     def test_cli_cancels_an_accepted_launch_before_receiving_its_id(self):
         upstream_port = self.port
         for phase, number in (("submission", signal.SIGINT), ("lookup", signal.SIGTERM)):
