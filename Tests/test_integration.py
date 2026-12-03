@@ -706,6 +706,91 @@ class Integration(unittest.TestCase):
                 self.assertEqual(1, traffic.count(("POST", route + "/cancel")))
                 self.assertIn(("GET", "/v1/requests?submissionID=" + accepted["submissionID"]), traffic)
 
+    def test_cli_closes_stalled_cancellation_replies_and_drains_output(self):
+        upstream_port = self.port
+        accepted = threading.Event()
+        output_ready = threading.Event()
+        stop_reply = threading.Event()
+        closed = [threading.Event(), threading.Event()]
+        request = {}
+        traffic = []
+        closed_at_readback = []
+
+        class SlowCancel(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def relay(self):
+                _, status, payload = forward_to_helper(self, upstream_port)
+                traffic.append((self.command, self.path))
+                if self.command == "POST" and self.path == "/v1/requests" and status == 200:
+                    request.update(json.loads(payload))
+                    accepted.set()
+                route = "/v1/requests/" + request.get("id", "")
+                if self.path.startswith(route + "/events?") and status == 200 and json.loads(payload)["events"]:
+                    output_ready.set()
+                cancel_path = route + "/cancel"
+                attempts = traffic.count(("POST", cancel_path))
+                if self.command == "GET" and self.path == route and attempts == len(closed):
+                    closed_at_readback.append(all(connection.wait(.3) for connection in closed))
+                slow = self.command == "POST" and self.path == cancel_path and status == 200 and attempts <= len(closed)
+                if slow:
+                    payload = b" " * 256 + payload
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if slow:
+                    try:
+                        for byte in payload:
+                            self.wfile.write(bytes([byte]))
+                            if stop_reply.wait(.03):
+                                return
+                    except (BrokenPipeError, ConnectionResetError):
+                        closed[attempts - 1].set()
+                else:
+                    self.wfile.write(payload)
+
+            do_GET = do_POST = relay
+
+        cli = "import mpctl, sys; mpctl.RECONNECT_WINDOW = .8; sys.exit(mpctl.main())"
+        tool = "import signal; signal.alarm(12); print('before cancellation', flush=True); signal.pause()"
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "client"))
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowCancel) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+            try:
+                command = [sys.executable, "-c", cli, "--endpoint", f"http://127.0.0.1:{relay.server_port}",
+                           "--token-file", self.state / "launcher.token", "run", "--no-tty", "--",
+                           "/usr/bin/python3", "-c", tool]
+                with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as process:
+                    try:
+                        self.assertTrue(accepted.wait(4), "The helper did not receive the launch")
+                        self.approve(request)
+                        self.assertTrue(output_ready.wait(4), "The CLI did not start polling the running command")
+                        process.send_signal(signal.SIGINT)
+                        self.assertTrue(all(connection.wait(3) for connection in closed),
+                                        "The CLI did not close both stalled cancellation replies")
+                        out, err = process.communicate(timeout=3)
+                        self.assertEqual(143, process.returncode, err)
+                        self.assertEqual(b"before cancellation\n", out)
+                    finally:
+                        stop_reply.set()
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(5)
+                            if request:
+                                self.launcher.call("POST", "/v1/requests/" + request["id"] + "/cancel", {}, timeout=2)
+            finally:
+                relay.shutdown()
+                thread.join(timeout=3)
+        route = "/v1/requests/" + request["id"]
+        self.assertEqual(2, traffic.count(("POST", route + "/cancel")))
+        self.assertEqual([True], closed_at_readback)
+        self.assertEqual("cancelled", self.owner.call("GET", route)["state"])
+        audit = [json.loads(line) for line in (self.state / "audit.jsonl").read_text().splitlines()]
+        self.assertEqual(1, sum(entry["request"] == request["id"] and entry["action"] == "cancelled" for entry in audit))
+
     def test_cli_recovers_submissions_when_replies_stay_open(self):
         upstream_port = self.port
         folder = pathlib.Path(self.temp.name) / "MacPermissionsFixture-stalled-reply"

@@ -323,11 +323,13 @@ def dump(value):
     print(json.dumps(value, indent=2, sort_keys=True))
 
 
-def wait_request(client, request, *, interrupted=None):
+def wait_request(client, request, *, interrupted=None, before_poll=None):
     request_id = request["id"]
     print("Waiting for owner approval of request " + request_id, file=sys.stderr)
     deadline = time.monotonic() + 610
     while True:
+        if before_poll is not None:
+            before_poll()
         value = read_existing_request(client, "/v1/requests/" + request_id, interrupted=interrupted, deadline=deadline)
         state = value["state"]
         if state != "pending":
@@ -374,7 +376,7 @@ def run(client, options):
     submitting = False
     submission_started = False
     submission_gate = threading.Lock()
-    cancelling = False
+    cancel_requested = False
     cancel_sent = False
     early_cancel_failed = False
     cancel_signal = 0
@@ -395,32 +397,41 @@ def run(client, options):
         return client.submit(*launch_args, before_send=begin_submission_send, **request_options, **extra)
 
     def cancel_request():
-        nonlocal cancelling, cancel_sent
-        if route is None or cancelling or cancel_sent:
+        nonlocal cancel_requested, cancel_sent
+        cancel_requested = False
+        if route is None or cancel_sent:
             return cancel_sent
-        cancelling = True
+        post = partial(client.call, "POST", route + "/cancel", {})
+        for _ in range(2):
+            try:
+                if bounded_http_request(post, timeout=RECONNECT_WINDOW / 2).get("ok") is not True:
+                    raise InvalidResponse("The helper did not acknowledge cancellation.")
+            except APIError as error:
+                if not reply_unavailable(error):
+                    return False
+            else:
+                cancel_sent = True
+                return True
         try:
-            for _ in range(2):
-                try:
-                    client.call("POST", route + "/cancel", {})
-                except APIError as error:
-                    if not reply_unavailable(error):
-                        break
-                else:
-                    cancel_sent = True
-                    break
-            return cancel_sent
-        finally:
-            cancelling = False
+            observed = read_reply(client, route)
+        except APIError:
+            return False
+        cancel_sent = observed.get("id") == request["id"] and observed.get("state") == "cancelled"
+        return cancel_sent
+
+    def process_cancellation():
+        if cancel_requested and not cancel_request():
+            print(f"Could not confirm cancellation of request {request['id']}.", file=sys.stderr)
 
     def cancel(signum, _frame):
-        nonlocal cancel_signal
+        nonlocal cancel_signal, cancel_requested
         first_signal = cancel_signal == 0
         if first_signal:
             cancel_signal = signum
             interrupted.set()
         if route is not None:
-            cancel_request()
+            # The signal can interrupt Python while it is starting an HTTP worker.
+            cancel_requested = True
         elif submitting and first_signal:
             raise SubmissionInterrupted()
 
@@ -486,7 +497,7 @@ def run(client, options):
         if interrupted.is_set() and not cancel_request():
             early_cancel_failed = True
             raise Unavailable(f"Could not confirm cancellation of request {request['id']}.")
-        value = wait_request(client, request, interrupted=interrupted)
+        value = wait_request(client, request, interrupted=interrupted, before_poll=process_cancellation)
         running = value["state"] == "running"
         if not running and value.get("pid") is None:
             if interrupted.is_set() and value["state"] == "cancelled":
@@ -501,6 +512,7 @@ def run(client, options):
             threading.Thread(target=feed, daemon=True).start()
         cursor = 0
         while True:
+            process_cancellation()
             # A poll already in flight when input fails can still report the tool as running.
             confirm_input_failure = input_interrupted.is_set()
             result = read_existing_request(client, route + "/events?after=" + str(cursor), interrupted=interrupted)
