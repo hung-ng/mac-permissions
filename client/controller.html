@@ -10,7 +10,7 @@
 <div id="login" hidden class="card"><h2>Connect this controller</h2><p>Use the private controller URL printed by controller.py, or enter its browser session key. Your helper's owner credential stays in the controller process.</p><label for="key">Browser session key</label><input id="key" type="password" autocomplete="off"><button id="connect">Connect</button></div>
 <p role="status" aria-live="polite" id="error"></p>
 <div id="content" hidden>
-<div class="grid"><section class="card"><h2>Full Disk Access</h2><p id="fda">Unverified. A Settings toggle is not an access test.</p><button id="probe">Request a harmless live probe</button><details><summary>Repair access on the remote Mac</summary><p>Connect to the remote Mac's desktop from your local computer. Open System Settings → Privacy &amp; Security → Full Disk Access. Add the helper below and enable it. Authenticate as the owner if asked. Restart the helper if macOS requests it, then retry the blocked operation.</p><pre id="bundle"></pre><p>A local approval uses access the helper already has. Initial macOS consent may require interaction on the remote desktop.</p></details></section>
+<div class="grid"><section class="card"><h2>Full Disk Access</h2><p id="fda">Unverified. A Settings toggle is not an access test.</p><button id="probe" data-action-key="probe">Request a harmless live probe</button><details><summary>Repair access on the remote Mac</summary><p>Connect to the remote Mac's desktop from your local computer. Open System Settings → Privacy &amp; Security → Full Disk Access. Add the helper below and enable it. Authenticate as the owner if asked. Restart the helper if macOS requests it, then retry the blocked operation.</p><pre id="bundle"></pre><p>A local approval uses access the helper already has. Initial macOS consent may require interaction on the remote desktop.</p></details></section>
 <section class="card"><h2>App Management</h2><p id="app-management">Unverified. A successful read or tool launch does not prove permission to update or delete another app.</p><p>Use a disposable app for a real update test. If it is blocked, open System Settings → Privacy &amp; Security → App Management on the remote desktop and approve the helper. Repeat the exact operation in the same launch context.</p><details><summary>Helper identity and execution context</summary><pre id="identity"></pre></details></section></div>
 <section aria-labelledby="requests-title"><div class="row"><h2 id="requests-title">Requests and permission problems</h2><button id="refresh">Refresh</button></div><p>Review the tool, arguments, environment, and operation before approving. Each approval starts only the displayed request. Interactive approval also permits further input to that running tool.</p><div id="requests"></div></section>
 </div></main>
@@ -18,24 +18,30 @@
 let key=location.hash.slice(1);if(!window.nativeController)history.replaceState(null,'',location.pathname);
 let connected = false;
 let refreshing;
+const pendingActions = new Set();
 const $=s=>document.querySelector(s), el=(tag,text)=>{let node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node};
 async function api(path,body){if(window.nativeController){return await window.webkit.messageHandlers.nativeAPI.postMessage(body===undefined?{path}:{path,body})}let r=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});let value=await r.json();if(!r.ok){let e=Error(value.error||r.statusText);e.status=r.status;throw e}return value}
 function detail(parent,label,value){let d=el('details'),s=el('summary',label),p=el('pre',typeof value==='string'?value:JSON.stringify(value,null,2));d.append(s,p);parent.append(d)}
 async function performAction(button, path, body) {
-    if (button.disabled) return;
-    button.dataset.pending = '';
-    button.disabled = true;
+    const actionKey = button.dataset.actionKey;
+    if (!connected || pendingActions.has(actionKey)) return;
+    pendingActions.add(actionKey);
+    updateActionControls();
+    let actionError;
     try {
         await api(path, body);
-        await refresh();
     } catch (error) {
-        $('#error').textContent = error.message;
+        actionError = error;
+    }
+    try {
+        await refresh();
+        if (actionError && connected) $('#error').textContent = actionError.message;
     } finally {
-        delete button.dataset.pending;
-        button.disabled = !connected;
+        pendingActions.delete(actionKey);
+        updateActionControls();
     }
 }
-function action(parent,label,type,r){let b=el('button',label);if(type==='approve')b.className='primary';b.onclick=()=>performAction(b,'action',{id:r.id,fingerprint:r.fingerprint,action:type});parent.append(b)}
+function action(parent,label,type,r){let b=el('button',label);b.dataset.actionKey=r.id;if(type==='approve')b.className='primary';b.onclick=()=>performAction(b,'action',{id:r.id,fingerprint:r.fingerprint,action:type});parent.append(b)}
 function renderLaunch(a, s) {
     const argv = [s.argv0 ?? s.tool.path, ...s.args];
     const terminal = s.tty ? 'PTY, stdout and stderr merged' : 'pipes, separate stdout and stderr';
@@ -58,18 +64,21 @@ function updateConnection(available) {
     connected = available;
     const label = available ? 'Connected to remote helper' : 'Disconnected';
     if ($('#connection').textContent !== label) $('#connection').textContent = label;
-    for (const button of document.querySelectorAll('#probe, #requests button')) {
-        button.disabled = !available || button.hasAttribute('data-pending');
+    updateActionControls();
+}
+function updateActionControls() {
+    for (const button of document.querySelectorAll('button[data-action-key]')) {
+        button.disabled = !connected || pendingActions.has(button.dataset.actionKey);
     }
 }
 async function refresh(automatic = false) {
-    if (automatic && (refreshing || $('button[data-pending]'))) return;
+    if (automatic && (refreshing || pendingActions.size)) return;
     while (refreshing) await refreshing;
-    refreshing = readSnapshot(automatic);
+    refreshing = updateSnapshot(automatic);
     try { await refreshing; }
     finally { refreshing = undefined; }
 }
-async function readSnapshot(automatic) {
+async function updateSnapshot(automatic) {
     try{
         let status, requests;
         if(window.nativeController){
@@ -87,11 +96,11 @@ async function readSnapshot(automatic) {
         $('#fda').textContent=typeof evidence==='object'?'Last helper operation: '+evidence.lastOperation.classification+'. Global access and target tool access remain unverified.':'Unverified. A Settings toggle is not an access test.';
         let app=status.permissions.appManagement;
         $('#app-management').textContent=typeof app==='object'?app.lastOperation.explanation:'Unverified. A successful read or tool launch does not prove permission to update or delete another app.';
-        if (!automatic || !connected || !$('article details[open], article :focus, button[data-pending]')) {
+        if (!automatic || !connected || !(pendingActions.size || $('article details[open], article :focus'))) {
             $('#requests').replaceChildren(...requests.map(render));
             if(!requests.length)$('#requests').append(el('p','No requests yet. Start a tool with mpctl run, or request a live probe.'));
-            $('#error').textContent='';
         }
+        if (!automatic || !connected) $('#error').textContent='';
         updateConnection(true);
     }catch(e){
         updateConnection(false);
